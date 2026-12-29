@@ -31,9 +31,12 @@ for each system. It takes about 50 MB: 40 for V8, the JavaScript engine of Chrom
 and time zones, and 1 for isotape itself. These are optional packages, so do not install with `--omit=optional`; and if
 you bundle your service, leave `isotape` out of the bundle.
 
+For TypeScript, install `@types/node` as a development dependency and include `"node"` in `compilerOptions.types`
+in your `tsconfig.json`.
+
 ## A first program
 
-Save this as `first-program.mjs` and run `node first-program.mjs`:
+Save this as `first-program.mjs` and run `node first-program.mjs` (with Yarn Plug'n'Play, run `yarn node first-program.mjs`).
 
 ```ts
 import { Isotape } from 'isotape';
@@ -186,7 +189,9 @@ export async function runTurns(agentId: string, turns: string[], signal: AbortSi
 ## Bring a runtime of your own
 
 If programs expect more than bare JavaScript, for instance a file system, write that layer in JavaScript,
-`prepare` it, and hand it large data without copying:
+`prepare` it, and hand it large data without copying.
+
+Save [`cities.json`](packages/isotape/examples/cities.json) in the directory where you run this example.
 
 ```ts
 import { readFile } from 'node:fs/promises';

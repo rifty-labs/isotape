@@ -130,9 +130,10 @@ the protection of `main` in step 3 are done, nothing else, and no name is reserv
 2. An account on npm with a second factor, and the organisation `isotape` there for the names `@isotape/…`. Do this early: if
    somebody else has that name, the two platform packages need another one, and that changes code.
 3. In the settings of the repository:
-   - `main` is protected. **Today:** changes only by a pull request, and only if four of the five jobs of `ci.yml` are
-     green (`new-c-library` need not be), for administrators too. Nobody else has to approve: GitHub lets nobody approve their own, and there is one maintainer. With two or
-     more, ask for that as well.
+   - `main` is protected. Even administrators need a pull request with passing `rust`, `rust-release`, `old-c-library`
+     and `typescript` checks. Before a release, make sure all applicable checks pass on the commit you ship.
+     GitHub does not let the only maintainer approve their own pull request. With two or more maintainers, require
+     another maintainer's approval as well.
    - An environment `npm`, with a required reviewer, and only the branch `main` allowed. Switch off "Allow administrators to
      bypass configured protection rules", which is on at first. With two maintainers or more, also prevent
      self-review; a single one approves their own start.
