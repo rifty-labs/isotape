@@ -49,10 +49,12 @@ unsafe extern "C" fn find_environment(
     }
 }
 
-/// None if `variables` is not the list that the kernel made, with all that was in it: then nobody knows where the rest is. The kernel lays
-/// the list right behind that of the arguments, the texts right behind theirs and without holes, and behind the list a number that is not 0.
-/// Who changes a variable moves the list, or puts a text from elsewhere into it. Who takes one away moves the others up, and
-/// a second null stands at the end.
+/// None if somebody has changed a variable by the functions of the C library: then nobody knows where the rest is. The kernel lays the list right
+/// behind that of the arguments, the texts right behind theirs and without holes, and behind the list a number that is not 0. Those functions
+/// move the list, or put a text from elsewhere into it, or take one away and move the others up, and then a second null stands at the end.
+///
+/// What is written straight into the memory can go unnoticed, such as a null in the middle of the list or a zero in the last text. Then the place
+/// is too short, but always a part of the environment. What ran before in this process can never be known fully.
 ///
 /// # Safety
 ///
@@ -134,6 +136,10 @@ mod tests {
             ),
             ("without one between", &[program, x, null, a, c, null, null]),
             ("without the last", &[program, x, null, a, b, null, null]),
+            (
+                "a hole, and one more behind",
+                &[program, x, null, a, c, null, number],
+            ),
             ("without any", &[program, x, null, null, null]),
             (
                 "another first",
@@ -150,8 +156,13 @@ mod tests {
         ] {
             assert_eq!(place(list, 2, 3), None, "{what}");
         }
-        assert_eq!(place(&whole, 2, 4), None, "a list at another place");
         assert_eq!(place(&whole, 0, 3), None, "no argument");
+        assert_eq!(place(&whole, -1, 3), None, "no number of arguments");
+        // With the same texts, as if the list had grown and shrunk again.
+        let moved = [a, b, c, null, number];
+        // SAFETY: the arguments are as above, and the other list is one too.
+        let place_by_moved = unsafe { place_of(2, whole.as_ptr(), moved.as_ptr()) };
+        assert_eq!(place_by_moved, None, "a list at another place");
         // SAFETY: the arguments are as above.
         let cleared = unsafe { place_of(2, whole.as_ptr(), ptr::null()) };
         assert_eq!(cleared, None, "no list at all");

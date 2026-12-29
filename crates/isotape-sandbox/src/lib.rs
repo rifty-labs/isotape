@@ -159,9 +159,12 @@
 //! say what [`OwnMemory`] needs, and the lock fails. Two things come another way:
 //!
 //! - **Where the environment is**: `/proc/self/stat` says 0 there. So each program that uses this crate notes the place before `main`, by
-//!   the list of variables that the kernel gave it. That is used only where the kernel says 0. If a library has changed the list
-//!   before, the place is not known, and the lock fails. Needs glibc, as isotape does.
-//! - **What the process has**: `VmRSS` and `VmSwap`. That is more than on Linux and never less: shared memory counts too, and
+//!   the list of variables that the kernel gave it. That is used only where the kernel says 0. Needs glibc, as isotape does.
+//!   A library that the system loads with the program runs before that. If it has changed a variable by the functions of the C library, the
+//!   place is not known, and the lock fails. What it has written straight into the memory can go unnoticed, and then a part of the environment can
+//!   stay there; what is erased is always a part of the environment, never other memory. So with such a library do not start a program that uses this
+//!   crate with secrets in its environment. isotape itself gives its processes `TZ` and `LC_ALL` only.
+//! - **What the process has**: `VmRSS` and `VmSwap`. That is more than on Linux and never less in what we tried: shared memory counts too, and
 //!   pieces of 2 MiB as a whole.
 //!
 //! [`in_gvisor`] says whether this process is in one.

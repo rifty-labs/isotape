@@ -19,7 +19,7 @@ pub(crate) struct OwnMemory {
 /// the tables that say where they are. A program that touches one byte in many places makes the tables large.
 const NAMES: &[&str] = &["RssAnon:", "VmSwap:", "VmPTE:"];
 
-/// gVisor has not all of these. What it has counts too much and never too little: shared memory as well, and pieces of 2 MiB as a
+/// gVisor has not all of these. What it has counts too much, and never too little in what we tried: shared memory as well, and pieces of 2 MiB as a
 /// whole. The tables are its own, outside of the process.
 const NAMES_IN_GVISOR: &[&str] = &["VmRSS:", "VmSwap:"];
 

@@ -859,10 +859,12 @@ mod tests {
             // With the lines that count elsewhere too.
             let short = status.replace("\nRssAnon:\t 5 kB", "");
             fs::write(folder.join("status"), short).unwrap();
-            let all = bytes_in(&status_in(&folder).unwrap(), || true);
-            (held.bytes, held.threads, held.is_headless, all)
+            let about = status_in(&folder).unwrap();
+            let all = bytes_in(&about, || true);
+            let marked = is_marked_killed(&about);
+            (held.bytes, held.threads, held.is_headless, all, marked)
         };
-        let right = (Some(8 << 10), 300, false, Some(11 << 10));
+        let right = (Some(8 << 10), 300, false, Some(11 << 10), false);
         assert_eq!(look("isotape-worker"), right);
         for name in [
             "\nThreads:\t1",
