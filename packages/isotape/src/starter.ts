@@ -67,7 +67,7 @@ type Message =
   | { readonly refused: number; readonly error: number }
   | { readonly killed: number }
   | { readonly total: number }
-  | { readonly gap: "service" | "end-first" | "look" | "limit" | "groups" | "group" | "unlimited" | "priority"; readonly why: string }
+  | { readonly gap: "service" | "end-first" | "look" | "limit" | "groups" | "group" | "unlimited" | "priority" | "gvisor"; readonly why: string }
   | { readonly ended: number; readonly code: number | null; readonly signal: number | null; readonly memory?: number; readonly threads?: number; readonly headless?: number; readonly unasked?: true; readonly filled?: number }
   | { readonly unavailable: string };
 
@@ -367,13 +367,25 @@ const noGroups = {
 const noPriority =
   "The programs of isotape have the same right to the processor as your service here, so while they compute your service may have to wait longer for its turn, about three times as long with many of them. " +
   "Let the service and its processes make the system call `setpriority`: in a systemd unit it is part of `@resources` for `SystemCallFilter=`. In a process namespace of its own let the service have a `/proc` of its own too";
+/** All in one: none of it is to be changed from inside, and gVisor does not say no to what isotape asks of it. */
+const inGvisor =
+  "isotape runs in gVisor here, which accepts some of what isotape asks of Linux and does not do it. " +
+  "When memory runs out, gVisor ends the whole container, your service too, and not only the worker process that took too much. A hostile program can bring that about, unless the options leave room for the worst. " +
+  "Programs have the same right to the processor as your service, so it may have to wait longer for its turn. " +
+  "A hostile program can compute for several times its `cpuMs`; `wallMs` holds. " +
+  "A process may have fewer memory mappings than gVisor says, so in `'shared-process'` a hostile program may end it with the runs of all tenants. " +
+  "Let something start the container again when it ends, and give tenants who must not harm each other a container each";
 const isOfGroups = (gap: string): gap is keyof typeof noGroups => gap in noGroups;
 const warned = new Set<string>();
 
 /** Once for the service, however many starters say it, or once for each thread of Node that uses isotape: nothing is wrong with a run, and an operator has to know. */
-function warn(gap: keyof typeof gaps | keyof typeof noGroups | "priority", why: string): void {
+function warn(gap: keyof typeof gaps | keyof typeof noGroups | "priority" | "gvisor", why: string): void {
   if (warned.has(gap)) return;
   warned.add(gap);
+  if (gap === "gvisor") {
+    process.emitWarning(`${inGvisor}. The options that leave enough room: docs/api.md, "A safe setting in gVisor". More: "Inside gVisor" there.`, { code: "ISOTAPE_IN_GVISOR" });
+    return;
+  }
   if (gap === "priority") {
     process.emitWarning(`${noPriority}. The system says: ${why}. More: docs/api.md, "Who has the processor first?".`, { code: "ISOTAPE_NO_PRIORITY" });
     return;

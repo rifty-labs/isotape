@@ -5,6 +5,7 @@ use std::io;
 use std::os::unix::fs::FileExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Component, Path, PathBuf};
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use super::NotShown;
@@ -23,6 +24,12 @@ pub const HAS_ANOTHER_BOUND: bool = true;
 
 /// Less than one part of so many is left: then memory is short.
 const SHORT_PART: u64 = 8;
+
+/// Whether gVisor stands in for Linux here. It has to be asked once before the lock, which refuses the question.
+pub fn in_gvisor() -> bool {
+    static IN_GVISOR: LazyLock<bool> = LazyLock::new(isotape_sandbox::in_gvisor);
+    *IN_GVISOR
+}
 
 /// Where a system says which groups this process is in, and what each may have. Tests have files of their own.
 struct Groups<'a> {
@@ -86,7 +93,12 @@ pub fn may_give_way() -> io::Result<()> {
 
 /// Whether [`memory`] can see a limit of the group this process is in. Without that only the machine counts, and a container
 /// may be full long before. A limit above what a container can see at all is not noticed.
+///
+/// In gVisor the machine of `/proc/meminfo` is the container: it has the size of its limit. The groups there are of its own making.
 pub fn sees_limits() -> io::Result<()> {
+    if in_gvisor() {
+        return Ok(());
+    }
     let Groups { own, root } = Groups::of_this_system();
     sees_limits_of(&own_groups(own)?, root)
 }
@@ -177,24 +189,34 @@ pub struct Held {
 /// 2 MiB fills them, and counts nowhere else. Not what it shares, because the kernel counts that once for each place it
 /// is mapped at, such as shared bytes for each run that reads them. So code that has broken out of V8 can hide memory
 /// here, as it can in a file in memory that it does not map. Then only [`FirstToEnd`] helps.
+///
+/// gVisor does not say it like that. There all that is in memory counts, also what it shares, and pieces of 2 MiB as a whole.
 pub fn held_by(process: u32) -> io::Result<Held> {
     held_in(&PathBuf::from(format!("/proc/{process}")))
 }
 
 fn held_in(folder: &Path) -> io::Result<Held> {
     let about = status_in(folder)?;
-    let bytes: [Option<u64>; 3] = ["RssAnon", "VmSwap", "VmPTE"].map(|name| number(&about, name));
     let threads = line(&about, "Threads").and_then(|threads| threads.parse::<u64>().ok());
     // The state is that of the first thread.
     let first_has_ended = line(&about, "State").is_some_and(|state| state.starts_with('Z'));
     match threads {
         Some(threads) if threads > 1 || !first_has_ended => Ok(Held {
-            bytes: bytes.into_iter().sum(),
+            bytes: bytes_in(&about, in_gvisor),
             threads,
             is_headless: first_has_ended && !is_marked_killed(&about),
         }),
         _ => Err(io::Error::from_raw_os_error(libc::ESRCH)),
     }
+}
+
+/// The other lines count only where the first is missing for every process. On Linux that means that this one is about to end.
+fn bytes_in(about: &[u8], in_gvisor: impl FnOnce() -> bool) -> Option<u64> {
+    let sum = |names: &[&str]| names.iter().map(|name| number(about, name)).sum();
+    if line(about, "RssAnon").is_none() && in_gvisor() {
+        return sum(&["VmRSS", "VmSwap"]);
+    }
+    sum(&["RssAnon", "VmSwap", "VmPTE"])
 }
 
 fn status_in(folder: &Path) -> io::Result<Vec<u8>> {
@@ -777,6 +799,21 @@ mod tests {
         let held = held_in(&folder).unwrap();
         assert_eq!((held.bytes, held.threads), (Some(7 << 10), 9));
         fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn only_in_gvisor_all_that_is_in_memory_counts() {
+        let full = b"VmRSS:\t 9 kB\nRssAnon:\t 5 kB\nVmPTE:\t 1 kB\nVmSwap:\t 2 kB\n";
+        let short = b"VmRSS:\t 9 kB\nVmSwap:\t 2 kB\n";
+        assert_eq!(bytes_in(full, || false), Some(8 << 10));
+        assert_eq!(bytes_in(short, || false), None);
+        assert_eq!(bytes_in(full, || true), Some(8 << 10));
+        assert_eq!(bytes_in(short, || true), Some(11 << 10));
+        assert_eq!(
+            bytes_in(b"State:\tZ (zombie)\n", || true),
+            None,
+            "it has ended"
+        );
     }
 
     #[test]

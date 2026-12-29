@@ -53,6 +53,8 @@ struct Starter {
     total: Option<u64>,
     /// Why it can give workers no groups, if it was told to. In most places where these tests run nobody lets it.
     no_groups: Option<String>,
+    /// It has said that it runs in gVisor.
+    in_gvisor: bool,
     /// Arrived, and the line about them not yet read.
     descriptors: Vec<OwnedFd>,
 }
@@ -130,6 +132,7 @@ impl Starter {
             text: Vec::new(),
             total: None,
             no_groups: None,
+            in_gvisor: false,
             descriptors: Vec::new(),
         }
     }
@@ -182,7 +185,7 @@ impl Starter {
         self.orders.as_mut().unwrap().write_all(&order).unwrap();
     }
 
-    /// The next line, but for those about all memory and about groups. Empty if the starter closed the socket.
+    /// The next line, but for those about all memory, groups and gVisor. Empty if the starter closed the socket.
     fn line(&mut self) -> String {
         loop {
             if let Some(end) = self.text.iter().position(|&byte| byte == b'\n') {
@@ -195,6 +198,12 @@ impl Starter {
                 if let Some(why) = line.strip_prefix(r#"{"gap":"groups","why":""#) {
                     let why = why.trim_end().strip_suffix(r#""}"#).unwrap().to_owned();
                     assert_eq!(self.no_groups.replace(why), None, "it is said once");
+                    continue;
+                }
+                if line.starts_with(r#"{"gap":"gvisor","#) {
+                    assert!(isotape_sandbox::in_gvisor(), "this is another system");
+                    assert!(!self.in_gvisor, "it is said once");
+                    self.in_gvisor = true;
                     continue;
                 }
                 return line.trim_end().into();
@@ -1355,6 +1364,19 @@ fn the_kernel_ends_workers_first_and_neither_the_starter_nor_the_service() {
         assert_eq!(end_first(starter.process.id()), own);
     }
     assert_eq!(end_first(std::process::id()), own);
+}
+
+/// What isotape cannot have there fails without an error, so it goes by the name of the system. Everywhere else nothing is said.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_service_hears_in_gvisor_and_only_there_what_is_missing() {
+    let mut starter = Starter::with_groups(YES);
+    starter.start(1);
+    assert_eq!(starter.in_gvisor, isotape_sandbox::in_gvisor());
+    if starter.in_gvisor {
+        let why = starter.no_groups.as_deref().unwrap();
+        assert!(why.contains("runs in gVisor"), "{why}");
+    }
 }
 
 /// It gets the number of the service, which gave the kernel this order long before.

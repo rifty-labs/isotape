@@ -91,7 +91,7 @@ const O_LARGEFILE: c_int = 0o100_000;
 fn rules(own_pid: libc::pid_t, own_status: c_int) -> Vec<(c_long, Rule)> {
     use Rule::{Allow, AllowIf, Fail};
 
-    // The clocks of the system, or the processor time of one thread. The kernel itself wants
+    // The clocks of the system, or the processor time of one thread. Linux itself wants
     // that thread to be one of this process. Other negative numbers mean the processor time of
     // any process, or a descriptor.
     let clock = || AllowIf(vec![vec![only(0, INT, 0xf)], vec![all_set(0, 0x8000_0004)]]);

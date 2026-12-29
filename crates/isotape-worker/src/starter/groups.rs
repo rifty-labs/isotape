@@ -132,6 +132,9 @@ struct Had {
     is_with_files: bool,
 }
 
+/// Groups can be made there, and take a limit. But they do not hold to it, and nothing says so.
+const IN_GVISOR: &str = "this container runs in gVisor, which does not hold groups to their limit: for groups run it without gVisor";
+
 /// Where a worker is to start.
 pub struct Place {
     /// Whoever writes `0` there is in the group. Closes where a program starts.
@@ -144,6 +147,9 @@ impl WorkerGroups {
     /// no groups. If only the last steps fail, after [`Site::lay_out`], those for the service and for all workers stay, and nobody
     /// uses the second.
     pub fn new(service: u32, threads: u64) -> Result<Self, String> {
+        if super::in_gvisor() {
+            return Err(IN_GVISOR.into());
+        }
         let mut layout = Layout::new(&Groups::of_this_system(), service)?;
         let mut rest = Rest::default();
         let now = layout
