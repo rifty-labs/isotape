@@ -41,7 +41,8 @@ pub(crate) struct Grace {
     /// It has worked so long, by [`Control::worked`], that it will not come back. Only time it had a
     /// processor counts, since on a busy machine it may have to wait for one. And not the time of full
     /// collections: when the heap is full V8 makes up to seven before it looks whether it should
-    /// stop, and with a large heap that takes seconds.
+    /// stop, and with a large heap that takes seconds. A `Map` that has filled 128 MiB worked for 0.3 s after the stop on
+    /// GitHub's Macs, and for 0.54 s in the slowest of 363 runs.
     pub(crate) work: Duration,
     /// It will not come back, whatever it does.
     pub(crate) wall: Duration,
@@ -1131,6 +1132,26 @@ pub(crate) mod tests {
         assert!(!is_lost());
         work(WORK);
         assert!(is_lost());
+    }
+
+    /// The times that docs/protocol.md names, "Leaving". What a thread has worked is set here, so no clock has a part in it.
+    #[test]
+    fn a_thread_is_lost_once_it_has_worked_for_900_ms_or_its_time_is_over() {
+        let clock = ThreadClock::of_this_thread();
+        let at = Instant::now();
+        for (grace, wall) in [(Grace::USUAL, 5000), (Grace::AMONG_STRANGERS, 1000)] {
+            let control = endless().with_grace(grace);
+            let is_lost = |worked: u64, passed: u64| {
+                let before = Duration::from_millis(7);
+                let worked = before + Duration::from_millis(worked);
+                control.worked.until.store(nanos(worked), Ordering::Relaxed);
+                let now = at + Duration::from_millis(passed);
+                control.lost_by(now, at, before, clock).is_none()
+            };
+            assert!(!is_lost(899, wall - 1));
+            assert!(is_lost(900, wall - 1));
+            assert!(is_lost(0, wall));
+        }
     }
 
     const SECOND: Duration = Duration::from_secs(1);

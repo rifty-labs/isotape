@@ -360,12 +360,14 @@ time is over, about twice in eleven minutes at the most, and under new names aga
   its `cpuMs` and `wallMs`. Its texts, prepared states and shared bytes are sent anew. It never waits for a process
   because of this, and no run is lost for it.
 - *It can happen to a tenant that means no harm.* A program with a large full heap can need more than the second it has
-  to stop, and so can any program on a machine with too few processors, or if the machine or its container stands
-  still for a second just then. It can also be the doing of others: a program that has to stop can [get its turn too
-  late](memory.md#why-did-a-run-end-with-lost) beside others that collect garbage. **A hostile tenant can bring that
-  about.** With enough programs at work it takes the processors that a program of its neighbour needs to stop in
-  time. Then the neighbour is separated, and the hostile tenant is not, so it can go on with that under one name.
-  isotape cannot tell these from an attack.
+  to stop, and so can any program on a machine with too few processors or with all of them busy, or if the machine or
+  its container stands still for a second just then. A raised `cpuMs` makes it likelier, because a program that grows
+  without end then gets as far as a full heap. So leave `cpuMs` low in `'shared-process'`, and use
+  `'process-per-tenant'` for programs that need more. It can also be the doing of others: a program that has to stop can
+  [get its turn too late](memory.md#why-did-a-run-end-with-lost) beside others that collect garbage. **A hostile tenant
+  can bring that about.** With enough programs at work it takes the processors that a program of its neighbour needs to
+  stop in time. Then the neighbour is separated, and the hostile tenant is not, so it can go on with that under one
+  name. isotape cannot tell these from an attack.
 - *A program that has broken out of V8* can say in its process that programs are lost there, also of other tenants, but
   only of those that have a run in it. Then these are separated, and their other processes of all take no new runs.
 - *When nobody is separated.* If V8 finds an error in itself, or the system ends the process, all its runs are lost at
