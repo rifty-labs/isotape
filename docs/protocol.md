@@ -604,7 +604,7 @@ the worker is a program, so it cannot raise it). It would inherit the number of 
 about 2 KiB for each that count for no process. An honest worker has its three pipes and one file for each handle to shared bytes. macOS keeps the inherited number.
 
 **Killing** cannot hit a stranger. The starter is the parent, and the system gives the id of a child to nobody else before the
-parent has asked how it ended. After that the starter forgets the number, and an order for it does nothing.
+parent has asked how it ended. After that an order to kill it does nothing.
 
 `f` is `true` if the worker has the file. If the starter cannot open it, the worker starts without, and `f` is `false`.
 

@@ -1809,6 +1809,9 @@ programs, reading or signalling other processes. It is weaker in these points:
   service read `/dev/null`: isotape tries with that file, and no worker process starts without.
 - **Two worker processes that programs have broken out in can pass each other bits,** and such a program can learn some
   numbers about the processes of the system: [which](neighbours.md#when-a-program-has-broken-out-of-v8).
+- **Programs that have broken out of V8 can fill memory that all network connections of the Mac share.** With the default
+  options those of one `Isotape` can hold up to about a third of it, and those of three or four all: then other connections
+  find no room. So have few `Isotape`s on one Mac, best one for all tenants. [The bound](protocol.md#the-starter).
 - When a worker process crashes, macOS may keep a crash report with parts of its memory, such as registers and stacks,
   on the machine. It counts as a crash too when the system ends a process for something the sandbox forbids.
 
@@ -2132,8 +2135,8 @@ need not do anything for that, and a program cannot tell.
   `medium: Memory` there.
 - **What finds no room goes through the pipe:** slower, and with the same result. So do all large bytes on macOS.
 - **On macOS the pipes of the first worker processes are faster than those of the others.** On an Apple M2 a run with an
-  input of 1 MiB took about half the time with them, and one with 32 MiB a fifth. They are for 10 processes on a Mac with
-  8 GB of memory, 21 with 16 GB, 42 with 32 GB or more. A process keeps its place until it ends, so tenants who keep
+  input of 1 MiB took about half the time with them, and one with 32 MiB a fifth. They are for 10 processes of each
+  `Isotape` on a Mac with 8 GB of memory, 21 with 16 GB, 42 with 32 GB or more. A process keeps its place until it ends, so tenants who keep
   theirs busy can leave the slower ones to others. That costs speed and nothing else.
   [Why not all](protocol.md#the-starter).
 - **Through the pipe** a `Uint8Array` of 64 KiB or more costs no copy in the worker process beyond the one out of the
