@@ -195,7 +195,7 @@ unsafe fn erase(place: Range<usize>) {
     static EMPTY: Empty = Empty([std::ptr::null()]);
 
     // SAFETY: the environment that the kernel wrote for this program lies there, on the stack of the main thread: the kernel says so, or
-    // the list that it made did. By the contract of this function nobody uses it.
+    // the list that it made did, but for what `place_of` says of libraries. By the contract of this function nobody uses it.
     unsafe {
         environ = EMPTY.0.as_ptr();
         std::slice::from_raw_parts_mut(place.start as *mut u8, place.len()).fill(0);

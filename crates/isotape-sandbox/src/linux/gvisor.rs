@@ -53,8 +53,9 @@ unsafe extern "C" fn find_environment(
 /// behind that of the arguments, the texts right behind theirs and without holes, and behind the list a number that is not 0. Those functions
 /// move the list, or put a text from elsewhere into it, or take one away and move the others up, and then a second null stands at the end.
 ///
-/// What is written straight into the memory can go unnoticed, such as a null in the middle of the list or a zero in the last text. Then the place
-/// is too short, but always a part of the environment. What ran before in this process can never be known fully.
+/// What is written straight into the memory can go unnoticed. With a null in the middle of the list or a zero in the last text the place is too
+/// short. It is too long if the zero at the end of the last text is gone, and lies elsewhere if the last argument and all texts were moved
+/// together. What ran before in this process can never be known fully.
 ///
 /// # Safety
 ///
