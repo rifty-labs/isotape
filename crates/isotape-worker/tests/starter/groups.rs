@@ -1507,16 +1507,78 @@ fn the_largest_of_all_workers_ends_whoever_has_started_it() {
         hear(&mut worker);
         workers.push(worker);
     }
-    let is_common = group_of(workers[0].id) == group.join(WORKERS).join("common");
-    assert_eq!(is_common, read(group.join("cgroup.max.descendants")) == "3");
-    resize(&group, 320);
+    let common = group.join(WORKERS).join("common");
+    let is_common = read(group.join("cgroup.max.descendants")) == "3";
+    for worker in &workers {
+        assert_eq!(group_of(worker.id) == common, is_common);
+    }
+    if is_common {
+        // Have the smaller worker's starter look as the larger one leaves cgroup.procs.
+        // Linux can still be returning its memory at that point.
+        let small = starters[0].process.id() as i32;
+        // SAFETY: the starter is our unreaped child.
+        assert_eq!(unsafe { libc::kill(small, libc::SIGSTOP) }, 0);
+        looks(&group, 3);
+        resize(&group, 320);
+        while processes(&common).contains(&workers[1].id) {
+            thread::yield_now();
+        }
+        // SAFETY: the starter is still our unreaped child.
+        assert_eq!(unsafe { libc::kill(small, libc::SIGCONT) }, 0);
+    } else {
+        resize(&group, 320);
+    }
     let line = starters[1].line();
     assert!(
         line.starts_with(r#"{"ended":1,"code":null,"signal":9,"memory":"#),
         "{line}"
     );
     looks(&group, 3);
-    assert!(is_alive(&workers[0]));
+    let events = read(group.join("memory.events"));
+    assert!(events.lines().any(|line| line == "oom_kill 0"), "{events}");
+    assert!(
+        is_alive(&workers[0]),
+        "large {line}, small {}",
+        starters[0].line()
+    );
+    assert_eq!(budget(&group), 192 * MIB);
+    tell(&mut workers[0], 1, "own");
+    hear(&mut workers[0]);
+    let mut next = start_taker(&mut starters[1], 2);
+    tell(&mut next, 1, "own");
+    hear(&mut next);
+    fs::remove_file(program).unwrap();
+}
+
+/// A worker that has ended still counts in pids.current until the service acknowledges its pipes.
+/// The others must still give back what the service needs.
+#[test]
+#[ignore = "needs in-groups.sh"]
+fn a_worker_waiting_to_be_reaped_does_not_hold_up_a_smaller_budget() {
+    let name = "a_worker_waiting_to_be_reaped_does_not_hold_up_a_smaller_budget";
+    let Some(group) = inside() else {
+        let case = Case::new("unreaped", 500);
+        fs::write(case.group.join("cgroup.max.descendants"), "3").unwrap();
+        return case.run(name);
+    };
+    let program = takes("unreaped");
+    let mut starter = Starter::with(&program, &["--groups", "128"]);
+    let (mut large, _) = start_and_hear(&mut starter, 1);
+    hear(&mut large);
+    tell(&mut large, 150, "own");
+    hear(&mut large);
+    let waiting = starter.start_without_answers(2);
+    starter.order(KILL, 2);
+    until(|| waiting.state() == Some('Z'));
+    resize(&group, 260);
+    let line = starter.line();
+    assert!(
+        line.starts_with(r#"{"ended":1,"code":null,"signal":9,"memory":"#),
+        "{line}"
+    );
+    assert_eq!(waiting.state(), Some('Z'));
+    looks(&group, 2);
+    assert_eq!(budget(&group), 132 * MIB);
     fs::remove_file(program).unwrap();
 }
 
