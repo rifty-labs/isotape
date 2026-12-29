@@ -7,7 +7,7 @@ process.on('warning', (warning: NodeJS.ErrnoException) => {
   process.exitCode = 1; // Fail this deployment check even if the program succeeds.
 });
 
-await using isotape = new Isotape({ memoryGroups: true });
+await using isotape = new Isotape({ memoryGroups: { keepForServiceMiB: 512 } });
 const result = await isotape.run({
   tenant: 'deployment-check',
   code: 'export default (x) => x * 2',

@@ -10,7 +10,7 @@ test("in gVisor, and only there, a service hears once what is missing, with or w
   // A service of its own: a warning comes once for each process.
   const service = `
     const { Isotape } = await import(${JSON.stringify(new URL("../src/index.ts", import.meta.url).href)});
-    for (const options of [{}, { placement: "shared-process" }, { memoryGroups: true }]) {
+    for (const options of [{}, { placement: "shared-process" }, { memoryGroups: { keepForServiceMiB: 512 } }]) {
       const isotape = new Isotape(options);
       console.log((await isotape.run({ tenant: "a", code: "export default 1" })).status);
       await isotape.close();

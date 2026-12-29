@@ -7,7 +7,6 @@ it_cannot_wake_others                                  shows that a wait at a fi
 the_tables_of_other_processors_are_closed              the call of another processor has another number there, so the line about it differs; it ends the process all the same
 what_the_system_lacks_is_said                          gVisor puts the filter on a thread that has another one, where Linux says no
 the_keeper_of_groups_does_that_and_nothing_else        no memory groups there, and no Landlock
-a_long_list_is_read_to_its_end                         no /proc/<pid>/smaps like that of Linux; only memory groups read it
 what_is_mapped_and_shared_is_not_counted               shared memory counts there: docs/api.md, "Inside gVisor"
 nobody_goes_for_what_a_stopped_program_still_holds     more memory counts there: docs/api.md, "Inside gVisor"
 a_worker_whose_pipes_cannot_be_sent_is_ended           descriptors on their way have no limit there, so nothing is refused

@@ -72,7 +72,7 @@ impl Starter {
 
     #[cfg(target_os = "linux")]
     fn with_groups(program: &str) -> Self {
-        Self::with(program, &["--groups"])
+        Self::with(program, &["--groups", "48"])
     }
 
     fn with(program: &str, options: &[&str]) -> Self {
@@ -2048,4 +2048,12 @@ fn a_long_input_goes_to_a_worker_in_few_writes() {
 #[cfg(target_os = "macos")]
 fn whole(frame: isotape_protocol::Frame<'_>) -> Vec<u8> {
     [&frame.header, frame.payload].concat()
+}
+
+#[test]
+fn groups_need_a_positive_number_of_mib() {
+    Starter::with(WORKER, &["--groups"]).assert_refuses("keepForServiceMiB");
+    for value in ["0", "-1", "1.5", "4294967296", ""] {
+        Starter::with(WORKER, &["--groups", value]).assert_refuses("keepForServiceMiB");
+    }
 }

@@ -69,7 +69,7 @@ type Message =
   | { readonly refused: number; readonly error: number }
   | { readonly killed: number }
   | { readonly total: number }
-  | { readonly gap: "service" | "end-first" | "look" | "limit" | "groups" | "group" | "unlimited" | "priority" | "gvisor"; readonly why: string }
+  | { readonly gap: "service" | "end-first" | "look" | "limit" | "groups" | "group" | "unlimited" | "reserve" | "floor" | "priority" | "gvisor"; readonly why: string }
   | { readonly ended: number; readonly code: number | null; readonly signal: number | null; readonly memory?: number; readonly threads?: number; readonly headless?: number; readonly unasked?: true; readonly filled?: number }
   | { readonly unavailable: string };
 
@@ -82,19 +82,19 @@ export class Starter {
   readonly #binary: string;
   readonly #program: string;
   readonly #runs: number;
-  readonly #groups: boolean;
+  readonly #keepForServiceMiB: number | undefined;
   #process: StarterProcess | undefined;
 
   /**
    * `binary` is the program of isotape, and `program` what it starts: the same but in tests. `runs` is how many one worker
    * may have at a time. The starter ends one that has more threads than these can need. With
-   * `groups` it gives each worker a memory group, or says why it cannot.
+   * `keepForServiceMiB` it gives each worker a memory group, or says why it cannot.
    */
-  constructor(binary: string, program = binary, runs = 32, groups = false) {
+  constructor(binary: string, program = binary, runs = 32, keepForServiceMiB?: number) {
     this.#binary = binary;
     this.#program = program;
     this.#runs = runs;
-    this.#groups = groups;
+    this.#keepForServiceMiB = keepForServiceMiB;
   }
 
   /**
@@ -104,7 +104,7 @@ export class Starter {
    */
   start(whom: Whom, asker: Asker, file?: number): Asked {
     // All of it: it outlives this call, and Node may keep the context of the caller with whatever is made in it.
-    if (this.#process?.takesOrders !== true) this.#process = inNoContext(() => new StarterProcess(this.#binary, this.#program, this.#runs, this.#groups));
+    if (this.#process?.takesOrders !== true) this.#process = inNoContext(() => new StarterProcess(this.#binary, this.#program, this.#runs, this.#keepForServiceMiB));
     return this.#process.start(whom, asker, file);
   }
 
@@ -169,10 +169,12 @@ class StarterProcess {
   isGone = false;
   givesFiles = false;
 
-  constructor(binary: string, program: string, runs: number, groups: boolean) {
+  constructor(binary: string, program: string, runs: number, keepForServiceMiB: number | undefined) {
     this.#program = program;
-    this.#groups = groups;
-    const child = (this.#process = launch(binary, ["start", program, String(runs), ...(groups ? ["--groups"] : [])], ["pipe", "ignore", "pipe", "ipc"]));
+    this.#groups = keepForServiceMiB !== undefined;
+    const args = ["start", program, String(runs)];
+    if (keepForServiceMiB !== undefined) args.push("--groups", String(keepForServiceMiB));
+    const child = (this.#process = launch(binary, args, ["pipe", "ignore", "pipe", "ipc"]));
     child.on("error", (error) => {
       if (child.pid === undefined) this.#end(error.message);
     });
@@ -384,6 +386,8 @@ const gaps = {
 };
 /** Only for who has asked for groups. Apart from the others, and with a code of its own: an ordinary container lacks what they need. */
 const noGroups = {
+  reserve: "isotape is using the service reserve already in effect for these memory groups",
+  floor: "isotape cannot leave the requested memory for your service",
   groups:
     "isotape makes no memory groups for its worker processes here, so if memory runs out, the system may end your service or the runs of other tenants, " +
     "and not only the process that took too much",
@@ -429,12 +433,20 @@ function warn(gap: keyof typeof gaps | keyof typeof noGroups | "priority" | "gvi
   process.emitWarning(what, { code: "ISOTAPE_MEMORY_NOT_WATCHED" });
 }
 
-/** No limit of a program, and maybe the fault of none in it: what has filled the machine is not known. */
+/** The starter reports the same field for memory pressure and for exceeding the combined worker budget. */
 function shortOfMemory(bytes: number, inGroups: boolean): string {
   const isMac = process.platform === "darwin";
+  if (inGroups && !isMac) {
+    return (
+      "Either the machine or its container was short of memory, or the workers exceeded their combined limit. " +
+      `The starter reported ${Math.round(bytes / 2 ** 20)} MiB for this worker. ` +
+      "Check the outer limit, compare the active `keepForServiceMiB` with your service's peak usage and leave enough room for all workers. " +
+      'See docs/memory.md, "A memory group for each worker process".'
+    );
+  }
   return (
     `${isMac ? "The machine is" : "The machine or its container is"} short of memory, and ${isMac ? "macOS" : "Linux"} counts ` +
-    `${Math.round(bytes / 2 ** 20)} MiB for this process, more than one may have then${inGroups ? ", or the most of all worker processes" : ""}. ` +
+    `${Math.round(bytes / 2 ** 20)} MiB for this process, more than one may have then. ` +
     `That need not be the fault of its programs: something else may have filled ${isMac ? "the machine, and shared bytes count once for each run" : "it"}. ` +
     "A repeat may succeed. If this comes again, lower the limits, or for runs `maxRuns`: docs/api.md, \"When memory runs out\"."
   );

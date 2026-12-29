@@ -371,7 +371,7 @@ const takesMuch = `
 /** The same for a service that asks for memory groups where there can be none. */
 const withoutItsGroups = (level: string) => {
   const none = `echo '{"gap":"groups","why":"a test says so"}' >&3; exec '${workerBinary()}' "$1" "$2" "$3" 400 '${level}'`;
-  return new Starter(script("little-memory-no-groups", none), workerBinary(), undefined, true);
+  return new Starter(script("little-memory-no-groups", none), workerBinary(), undefined, 256);
 };
 
 for (const [groups, starterOf] of [["", withLevel], [", also where memory groups cannot be", withoutItsGroups]] as const) {
@@ -552,7 +552,7 @@ test("a service hears that its memory groups have no limit any more, with all of
   const note = (warning: Error) => void warnings.push(warning);
   process.on("warning", note);
   t.after(() => process.off("warning", note));
-  const pool = new Pool(readPoolOptions({}), new Starter(script("says-gaps", `${says}exec '${workerBinary()}' "$1" "$2" "$3"`), workerBinary(), undefined, true));
+  const pool = new Pool(readPoolOptions({}), new Starter(script("says-gaps", `${says}exec '${workerBinary()}' "$1" "$2" "$3"`), workerBinary(), undefined, 256));
   t.after(() => pool.close(true));
   assert.equal((await pool.run(readRunOptions({ tenant: "a", code: "export default 1" }))).status, "ok");
   assert.deepEqual(warnings.map(({ code }) => code), ["ISOTAPE_NO_MEMORY_GROUPS", "ISOTAPE_MEMORY_NOT_WATCHED"]);
@@ -973,12 +973,12 @@ test("who asks for memory groups where there can be none hears once why and wher
     assert.equal(stdout, "ok\nok\n", stderr);
     return stderr;
   };
-  const stderr = said({ memoryGroups: true });
+  const stderr = said({ memoryGroups: { keepForServiceMiB: 256 } });
   assert.equal(stderr.split("ISOTAPE_NO_MEMORY_GROUPS").length, 2, stderr);
   assert.match(stderr, /the system may end your service or the runs of other tenants, .* Why: .+\. What to change: docs\/memory\.md, "A memory group for each worker process"\./);
   // The reason is there to its end, which says what to do. With several of them it is long.
   assert.match(stderr, isMac ? / Why: macOS has none\. / : / (Podman|for nothing else|hand that down)\. What to change: /);
-  assert.equal(said({ memoryGroups: true }, "--disable-warning=ISOTAPE_NO_MEMORY_GROUPS"), "");
+  assert.equal(said({ memoryGroups: { keepForServiceMiB: 256 } }, "--disable-warning=ISOTAPE_NO_MEMORY_GROUPS"), "");
   assert.equal(said({ memoryGroups: false }), "");
   assert.equal(said({}), "");
 });

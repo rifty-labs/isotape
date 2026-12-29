@@ -281,27 +281,37 @@ fn child_of(starter: &Starter, name: &str) -> Option<u32> {
     Some(child.parse().unwrap())
 }
 
-/// Until the starter has ended so many looks. At the end of each the group of the service gets the limit of the group around it, so
-/// that gets some pages less than its whole MiB, another number each time. What was there before is seen by the second look at the latest.
+/// Wait for the starter to copy memory.high at the end of each look. Keep it above the hard limit
+/// so this neither changes the workers' budget nor puts the service under memory pressure.
 fn looks(group: &Path, times: usize) {
     static PAGES: AtomicU64 = AtomicU64::new(0);
     for _ in 0..times {
-        let size: u64 = read(group.join("memory.max")).parse().unwrap();
-        let pages = 1 + PAGES.fetch_add(1, Ordering::Relaxed) % 100;
-        let size = (size.next_multiple_of(MIB) - pages * 4096).to_string();
-        fs::write(group.join("memory.max"), &size).unwrap();
-        // The group of the service is there when the starter has made it.
-        let copy = group.join(SERVICE).join("memory.max");
-        until(|| fs::read_to_string(&copy).is_ok_and(|text| text.trim() == size));
+        let high = (2048 * MIB + PAGES.fetch_add(1, Ordering::Relaxed) * 4096).to_string();
+        fs::write(group.join("memory.high"), &high).unwrap();
+        let copy = group.join(SERVICE).join("memory.high");
+        until(|| fs::read_to_string(&copy).is_ok_and(|text| text.trim() == high));
     }
 }
 
-/// The service takes less between two looks than what is kept free for it, until the starter has something to say.
-fn grow(has: &mut Vec<Vec<u8>>, group: &Path, starter: &Starter) {
-    while !wait_for(starter) {
-        has.push(vec![1_u8; 6 * MIB as usize]);
-        looks(group, 1);
-    }
+fn resize(group: &Path, mib: u64) {
+    fs::write(group.join("memory.max"), (mib * MIB).to_string()).unwrap();
+}
+
+/// A look already in progress can copy the new limit after reading the old one for workers.
+/// Wait for a complete look by the single starter in these tests.
+fn resize_and_observe(group: &Path, mib: u64) {
+    resize(group, mib);
+    looks(group, 2);
+    assert_eq!(
+        read(group.join(SERVICE).join("memory.max")),
+        (mib * MIB).to_string()
+    );
+}
+
+fn budget(group: &Path) -> u64 {
+    read(group.join(WORKERS).join("memory.max"))
+        .parse()
+        .unwrap()
 }
 
 /// For what another process does soon. In vain it ends by the time limit of the job.
@@ -389,15 +399,13 @@ fn each_worker_has_a_group_and_the_service_another() {
         // Half, or what is free but for an eighth. The service and two workers have less than 150 MiB of it.
         assert!((200 * MIB..=350 * MIB).contains(&most), "{most}");
     }
-    let all: u64 = read(group.join(WORKERS).join("memory.max"))
-        .parse()
-        .unwrap();
-    assert!(all <= 400 * MIB - 16 * MIB, "{all}");
+    assert_eq!(budget(&group), (400 - 48) * MIB);
     // A program that looks at its own group only, as Node does, sees what it saw before.
     assert_eq!(read(service.join("memory.max")), (400 * MIB).to_string());
-    // And one that is told its limit anew.
-    fs::write(group.join("memory.max"), (390 * MIB).to_string()).unwrap();
-    until(|| read(service.join("memory.max")) == (390 * MIB).to_string());
+    for outer in [390, 520] {
+        resize_and_observe(&group, outer);
+        assert_eq!(budget(&group), (outer - 48) * MIB);
+    }
 }
 
 /// What a worker could do about its group, before its own lock is on.
@@ -526,7 +534,7 @@ fn a_worker_that_takes_all_it_can_costs_no_other() {
     fs::remove_file(program).unwrap();
 }
 
-/// Even with each below half, the starter can end the fullest if together they reach into the service's reserve.
+/// Even with each below half, together they can meet the combined limit.
 /// Let the kernel alone act on the limits already set. It may end more than one worker.
 #[test]
 #[ignore = "needs in-groups.sh"]
@@ -547,7 +555,7 @@ fn of_workers_that_do_not_fit_together_some_end_and_the_service_goes_on() {
             Err(io::Error::last_os_error())
         }
     };
-    let mut starter = Starter::under(before, WORKER, &program, &["--groups"]);
+    let mut starter = Starter::under(before, WORKER, &program, &["--groups", "100"]);
     let mut workers = [1, 2, 3].map(|number| start_taker(&mut starter, number));
     let places = workers.each_ref().map(|worker| group_of(worker.id));
     let id = starter.process.id();
@@ -622,7 +630,7 @@ fn a_worker_costs_no_other_also_while_more_than_half_is_taken() {
     };
     for (service, neighbours, how) in cases {
         let has = vec![1_u8; service * MIB as usize + 1];
-        let mut starter = Starter::with_groups(&program);
+        let mut starter = Starter::with(&program, &["--groups", &(service + 32).to_string()]);
         let mut neighbour = start_taker(&mut starter, 1);
         tell(&mut neighbour, neighbours, "own");
         hear(&mut neighbour);
@@ -653,7 +661,7 @@ fn what_workers_have_read_of_files_does_not_raise_their_limit() {
     };
     let program = takes("files");
     let has = vec![1_u8; 100 * MIB as usize];
-    let mut starter = Starter::with_groups(&program);
+    let mut starter = Starter::with(&program, &["--groups", "144"]);
     let mut workers = [1, 2].map(|number| start_taker(&mut starter, number));
     let files = [1, 2].map(|number| NotInMemory::new(number, 60));
     for (worker, file) in workers.iter_mut().zip(&files) {
@@ -701,12 +709,11 @@ impl Drop for NotInMemory {
     }
 }
 
-/// What it has shows in no number of a process, and it takes nothing more. So nobody but the starter can see to it that the
-/// service has room.
+/// Even what no process shows counts when the outer limit falls.
 #[test]
 #[ignore = "needs in-groups.sh"]
-fn a_service_that_grows_slowly_ends_a_worker_that_does_nothing_and_not_itself() {
-    let name = "a_service_that_grows_slowly_ends_a_worker_that_does_nothing_and_not_itself";
+fn a_smaller_budget_ends_a_worker_even_if_it_takes_nothing_more() {
+    let name = "a_smaller_budget_ends_a_worker_even_if_it_takes_nothing_more";
     let Some(group) = inside() else {
         let case = Case::new("slowly", 400);
         fs::write(case.group.join("memory.oom.group"), "1").unwrap();
@@ -714,45 +721,49 @@ fn a_service_that_grows_slowly_ends_a_worker_that_does_nothing_and_not_itself() 
     };
     let program = takes("slowly");
     for how in ["hidden", "freed"] {
-        let mut starter = Starter::with_groups(&program);
+        resize(&group, 400);
+        let mut starter = Starter::with(&program, &["--groups", "128"]);
         let mut worker = start_taker(&mut starter, 1);
         tell(&mut worker, 190, how);
         hear(&mut worker);
-        let mut has = vec![vec![1_u8; 100 * MIB as usize]];
-        grow(&mut has, &group, &starter);
+        resize(&group, 300);
         let line = starter.line();
         assert!(
             line.starts_with(r#"{"ended":1,"code":null,"signal":9,"memory":"#),
             "{how}: {line}"
         );
-        assert!(has.iter().all(|piece| piece[0] == 1));
+        until(|| budget(&group) == 172 * MIB);
         start_taker(&mut starter, 2);
     }
     fs::remove_file(program).unwrap();
 }
 
-/// What it took before the starter came stays with the group it was in. A program that loads its data first and renews it later gives
-/// that back and takes as much in its own group. That counts once.
+/// Renewing service data and releasing it altogether leave the workers' budget unchanged.
 #[test]
 #[ignore = "needs in-groups.sh"]
-fn a_service_that_renews_what_it_had_before_ends_no_worker() {
-    let name = "a_service_that_renews_what_it_had_before_ends_no_worker";
+fn the_budget_is_independent_of_service_memory() {
+    let name = "the_budget_is_independent_of_service_memory";
     let Some(group) = inside() else {
         return Case::new("renews", 500).run(name);
     };
-    // So large that `malloc` gives each back at once.
     let piece = || vec![1_u8; 40 * MIB as usize];
     let mut has: Vec<_> = (0..4).map(|_| piece()).collect();
     let program = takes("renews");
-    let mut starter = Starter::with_groups(&program);
+    let mut starter = Starter::with(&program, &["--groups", "200"]);
     let mut worker = start_taker(&mut starter, 1);
     tell(&mut worker, 235, "hidden");
     hear(&mut worker);
     for one in &mut has {
         *one = Vec::new();
+        looks(&group, 2);
+        assert_eq!(budget(&group), 300 * MIB);
         *one = piece();
-        looks(&group, 1);
+        looks(&group, 2);
+        assert_eq!(budget(&group), 300 * MIB);
     }
+    drop(has);
+    looks(&group, 2);
+    assert_eq!(budget(&group), 300 * MIB);
     tell(&mut worker, 2, "own");
     hear(&mut worker);
     assert!(is_alive(&worker));
@@ -802,44 +813,8 @@ fn what_the_kernel_keeps_of_names_ends_no_worker() {
     fs::remove_file(program).unwrap();
 }
 
-/// But not those of what is open, and workers can open much.
-#[test]
-#[ignore = "needs in-groups.sh"]
-fn what_workers_have_open_does_not_count_as_left() {
-    let name = "what_workers_have_open_does_not_count_as_left";
-    let Some(group) = inside() else {
-        let case = Case::new("open", 400);
-        fs::write(case.group.join("memory.oom.group"), "1").unwrap();
-        return case.run(name);
-    };
-    let program = takes("open");
-    let mut starter = Starter::with_groups(&program);
-    let workers = [1, 2, 3, 4].map(|number| {
-        let mut worker = start_taker(&mut starter, number);
-        // It may have 16,384 files.
-        tell(&mut worker, 16, "names");
-        hear(&mut worker);
-        worker
-    });
-    let mut has = vec![vec![1_u8; 100 * MIB as usize]];
-    grow(&mut has, &group, &starter);
-    let line = starter.line();
-    assert!(line.contains(r#""signal":9,"memory":"#), "{line}");
-    assert!(has.iter().all(|piece| piece[0] == 1));
-    drop(workers);
-    fs::remove_file(program).unwrap();
-}
-
-/// Nor those of what the service has open.
-#[test]
-#[ignore = "needs in-groups.sh"]
-fn what_the_service_has_open_does_not_count_as_left() {
-    let name = "what_the_service_has_open_does_not_count_as_left";
-    let Some(group) = inside() else {
-        let case = Case::new("sockets", 400);
-        fs::write(case.group.join("memory.oom.group"), "1").unwrap();
-        return case.run(name);
-    };
+/// Docker can give this test a soft limit of 1024 files. Both socket cases need more.
+fn allow_open_files() {
     let mut files = libc::rlimit {
         rlim_cur: 0,
         rlim_max: 0,
@@ -850,18 +825,58 @@ fn what_the_service_has_open_does_not_count_as_left() {
         files.rlim_cur = files.rlim_max;
         assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &raw const files), 0);
     }
+}
+
+/// The records of files the workers hold open count against the workers' budget.
+#[test]
+#[ignore = "needs in-groups.sh"]
+fn what_workers_have_open_does_not_count_as_left() {
+    let name = "what_workers_have_open_does_not_count_as_left";
+    let Some(group) = inside() else {
+        let case = Case::new("open", 400);
+        fs::write(case.group.join("memory.oom.group"), "1").unwrap();
+        return case.run(name);
+    };
+    allow_open_files();
+    let program = takes("open");
+    let mut starter = Starter::with(&program, &["--groups", "128"]);
+    let workers = [1, 2, 3, 4].map(|number| {
+        let mut worker = start_taker(&mut starter, number);
+        // It may have 16,384 files.
+        tell(&mut worker, 16, "names");
+        hear(&mut worker);
+        worker
+    });
+    resize(&group, 200);
+    let line = starter.line();
+    assert!(line.contains(r#""signal":9,"memory":"#), "{line}");
+    drop(workers);
+    fs::remove_file(program).unwrap();
+}
+
+/// The service can close a large number of files without changing the reserve.
+#[test]
+#[ignore = "needs in-groups.sh"]
+fn the_budget_is_independent_of_open_files() {
+    let name = "the_budget_is_independent_of_open_files";
+    let Some(group) = inside() else {
+        let case = Case::new("sockets", 400);
+        fs::write(case.group.join("memory.oom.group"), "1").unwrap();
+        return case.run(name);
+    };
+    allow_open_files();
     let sockets: Vec<_> = (0..15_000).map(|_| UnixStream::pair().unwrap()).collect();
     let program = takes("sockets");
-    let mut starter = Starter::with_groups(&program);
+    let mut starter = Starter::with(&program, &["--groups", "160"]);
     let mut worker = start_taker(&mut starter, 1);
     tell(&mut worker, 150, "hidden");
     hear(&mut worker);
-    let mut has = vec![vec![1_u8; 100 * MIB as usize]];
-    grow(&mut has, &group, &starter);
-    let line = starter.line();
-    assert!(line.contains(r#""signal":9,"memory":"#), "{line}");
-    assert!(has.iter().all(|piece| piece[0] == 1));
+    looks(&group, 2);
+    assert_eq!(budget(&group), 240 * MIB);
     drop(sockets);
+    looks(&group, 2);
+    assert_eq!(budget(&group), 240 * MIB);
+    assert!(is_alive(&worker));
     fs::remove_file(program).unwrap();
 }
 
@@ -1067,7 +1082,7 @@ fn a_container_that_may_have_more_than_there_is_around_it_goes_by_what_there_is(
     looks(&group, 3);
     let limit = |of: &Path| read(of.join("memory.max")).parse::<u64>().unwrap();
     let all = limit(&group.join(WORKERS));
-    assert!((400 * MIB..500 * MIB).contains(&all), "{all}");
+    assert_eq!(all, (500 - 48) * MIB);
     let one = limit(&group_of(workers[1].id));
     assert!((250 * MIB..=all - 60 * MIB).contains(&one), "{one}");
     assert!(workers.iter().all(is_alive));
@@ -1159,8 +1174,8 @@ fn a_worker_may_have_what_one_that_has_just_ended_gave_back() {
 /// first is back.
 #[test]
 #[ignore = "needs in-groups.sh"]
-fn a_service_that_grows_slowly_ends_no_more_than_one_worker() {
-    let name = "a_service_that_grows_slowly_ends_no_more_than_one_worker";
+fn a_smaller_budget_ends_no_more_than_one_worker_if_one_suffices() {
+    let name = "a_smaller_budget_ends_no_more_than_one_worker_if_one_suffices";
     let Some(group) = inside() else {
         return Case::new("one", 600).run(name);
     };
@@ -1176,7 +1191,8 @@ fn a_service_that_grows_slowly_ends_no_more_than_one_worker() {
         &[(60, "own"), (150, "own"), (190, "hidden")],
     ];
     for (case, most) in cases.into_iter().zip([3, 3]) {
-        let mut starter = Starter::with_groups(&program);
+        resize(&group, 600);
+        let mut starter = Starter::with(&program, &["--groups", "128"]);
         let mut workers = Vec::new();
         for (number, (mib, how)) in (1..).zip(case) {
             let mut worker = start_taker(&mut starter, number);
@@ -1184,8 +1200,11 @@ fn a_service_that_grows_slowly_ends_no_more_than_one_worker() {
             hear(&mut worker);
             workers.push(worker);
         }
-        let mut has = vec![vec![1_u8; 100 * MIB as usize]];
-        grow(&mut has, &group, &starter);
+        // Leave room for all but the largest.
+        resize(
+            &group,
+            128 + case.iter().map(|(mib, _)| mib).sum::<u64>() - 10,
+        );
         let line = starter.line();
         let start = format!(r#"{{"ended":{most},"code":null,"signal":9,"memory":"#);
         assert!(
@@ -1201,7 +1220,6 @@ fn a_service_that_grows_slowly_ends_no_more_than_one_worker() {
             assert_eq!(is_alive(worker), number != most, "worker {number}");
         }
         start_taker(&mut starter, workers.len() as u32 + 1);
-        assert!(has.iter().all(|piece| piece[0] == 1));
     }
     fs::remove_file(program).unwrap();
 }
@@ -1219,7 +1237,7 @@ fn a_worker_that_starts_when_the_service_has_nearly_all_ends_and_not_the_service
         return case.run(name);
     };
     let program = takes("nearly");
-    let mut starter = Starter::with_groups(&program);
+    let mut starter = Starter::with(&program, &["--groups", "388"]);
     let left = 14 * MIB;
     let used: u64 = read(group.join("memory.current")).parse().unwrap();
     let has = vec![1_u8; (400 * MIB - left - used) as usize];
@@ -1244,24 +1262,22 @@ fn a_worker_that_starts_while_there_is_too_little_costs_no_other() {
     };
     let program = takes("meanwhile");
     let mut starters = [
-        Starter::with_groups(&program),
-        Starter::with_groups(&program),
+        Starter::with(&program, &["--groups", "256"]),
+        Starter::with(&program, &["--groups", "256"]),
     ];
     let mut worker = start_taker(&mut starters[0], 1);
     tell(&mut worker, 400, "own");
     hear(&mut worker);
     seat_of(&starters[1]);
     looks(&group, 2);
-    let bytes = |file: &str| read(group.join(WORKERS).join(file)).parse::<u64>().unwrap();
-    // 31 are kept for the service. Then all may have 20 more than they have.
-    let more = bytes("memory.max") - bytes("memory.current") - 20 * MIB;
-    let mut has = vec![vec![1_u8; more as usize]];
+    resize(&group, 696);
     looks(&group, 2);
     // The one that would end for the service cannot say so for a while: its starter stands still.
     let first = starters[0].process.id() as i32;
     // SAFETY: it is a child that nobody has waited for.
     assert_eq!(unsafe { libc::kill(first, libc::SIGSTOP) }, 0);
-    has.push(vec![1_u8; 28 * MIB as usize]);
+    resize(&group, 646);
+    looks(&group, 2);
     let mut new = starters[1].start_without_answers(1);
     let _ = new.waiting("stdin").write_all(b"200 hidden\n");
     let mut said = Vec::new();
@@ -1270,11 +1286,10 @@ fn a_worker_that_starts_while_there_is_too_little_costs_no_other() {
     assert!(!was_all_full(&group));
     // SAFETY: as above.
     assert_eq!(unsafe { libc::kill(first, libc::SIGCONT) }, 0);
-    assert!(has.iter().all(|piece| piece[0] == 1));
     fs::remove_file(program).unwrap();
 }
 
-/// It knows no limit yet, and writes that of all. Below what the workers of the first one have the kernel would end them.
+/// A joining starter must also wait for the fullest worker to end after a resize.
 #[test]
 #[ignore = "needs in-groups.sh"]
 fn a_starter_that_comes_while_there_is_too_little_ends_no_worker_of_another() {
@@ -1283,7 +1298,7 @@ fn a_starter_that_comes_while_there_is_too_little_ends_no_worker_of_another() {
         return Case::new("comes-late", 600).run(name);
     };
     let program = takes("comes-late");
-    let mut first = Starter::with_groups(&program);
+    let mut first = Starter::with(&program, &["--groups", "128"]);
     let mut workers = [1, 2].map(|number| start_taker(&mut first, number));
     for worker in &mut workers {
         tell(worker, 150, "own");
@@ -1294,15 +1309,11 @@ fn a_starter_that_comes_while_there_is_too_little_ends_no_worker_of_another() {
     let id = first.process.id() as i32;
     // SAFETY: it is a child that nobody has waited for.
     assert_eq!(unsafe { libc::kill(id, libc::SIGSTOP) }, 0);
-    let bytes = |file: &str| read(group.join(file)).parse::<u64>().unwrap();
-    // 18 are kept for the service, and these leave 8 of them.
-    let left = bytes("memory.max") - bytes("memory.current");
-    let has = vec![1_u8; (left - 8 * MIB) as usize];
-    let _second = Starter::with_groups(&program);
+    resize(&group, 410);
+    let _second = Starter::with(&program, &["--groups", "128"]);
     looks(&group, 2);
     assert!(workers.iter().all(is_alive));
     assert!(!was_all_full(&group));
-    assert!(has.iter().all(|byte| *byte == 1));
     // SAFETY: as above.
     assert_eq!(unsafe { libc::kill(id, libc::SIGCONT) }, 0);
     fs::remove_file(program).unwrap();
@@ -1317,7 +1328,7 @@ fn what_a_small_worker_has_read_of_files_does_not_raise_its_limit() {
         return Case::new("small", 1000).run(name);
     };
     let program = takes("small");
-    let mut starter = Starter::with_groups(&program);
+    let mut starter = Starter::with(&program, &["--groups", "256"]);
     let mut others = [1, 2].map(|number| start_taker(&mut starter, number));
     for other in &mut others {
         tell(other, 230, "own");
@@ -1330,15 +1341,14 @@ fn what_a_small_worker_has_read_of_files_does_not_raise_its_limit() {
     looks(&group, 2);
     let bytes = |file: &str| read(group.join(WORKERS).join(file)).parse::<u64>().unwrap();
     // Then all may have 12 MiB more than they have without the file.
-    let more = bytes("memory.max") - (bytes("memory.current") - 16 * MIB) - 12 * MIB;
-    let has = vec![1_u8; more as usize];
+    let outer = 256 * MIB + bytes("memory.current") - 16 * MIB + 12 * MIB;
+    fs::write(group.join("memory.max"), outer.to_string()).unwrap();
     looks(&group, 2);
     tell(&mut small, 60, "hidden");
     let line = starter.line();
     assert!(line.starts_with(r#"{"ended":3,"#), "{line}");
     assert!(!was_all_full(&group));
     assert!(others.iter().all(is_alive));
-    assert_eq!(has[1], 1);
     fs::remove_file(program).unwrap();
 }
 
@@ -1355,8 +1365,7 @@ fn files_of_a_worker_that_has_ended_are_no_room_for_the_next_when_little_is_left
         return case.run(name);
     };
     let program = takes("left-files");
-    let mut starter = Starter::with_groups(&program);
-    let used: u64 = read(group.join("memory.current")).parse().unwrap();
+    let mut starter = Starter::with(&program, &["--groups", "900"]);
     let (mut first, _) = start_and_hear(&mut starter, 1);
     hear(&mut first);
     let file = NotInMemory::new(1, 60);
@@ -1364,8 +1373,8 @@ fn files_of_a_worker_that_has_ended_are_no_room_for_the_next_when_little_is_left
     hear(&mut first);
     starter.order(KILL, 1);
     while !starter.line().starts_with(r#"{"ended":1,"#) {}
-    // 31 are kept for the service.
-    let mut has = vec![vec![1_u8; (1000 * MIB - 28 * MIB - used) as usize]];
+    // Leave 12 MiB for workers including the waiting process.
+    resize(&group, 912);
     looks(&group, 2);
     let (mut next, _) = start_and_hear(&mut starter, 2);
     let _ = next.waiting("stdin").write_all(b"12 hidden\n");
@@ -1373,8 +1382,7 @@ fn files_of_a_worker_that_has_ended_are_no_room_for_the_next_when_little_is_left
     // The end of what it says is the end of the worker.
     let is_there = next.waiting("stdout").read_exact(&mut said).is_ok();
     assert!(!is_there, "it could take what is left for the service");
-    has.push(vec![1_u8; 10 * MIB as usize]);
-    assert!(has.iter().all(|piece| piece[0] == 1));
+    assert_eq!(budget(&group), 12 * MIB);
     fs::remove_file(program).unwrap();
 }
 
@@ -1421,56 +1429,56 @@ fn a_small_worker_with_files_costs_no_other_when_all_have_much() {
 fn while_one_ends_for_the_service_the_others_go_on() {
     let name = "while_one_ends_for_the_service_the_others_go_on";
     let Some(group) = inside() else {
-        // Each time a new service: `malloc` would keep what the last one gave back, and take nothing new.
         for time in 0..3 {
             Case::new(&format!("go-on-{time}"), 600).run(name);
         }
         return;
     };
     let program = takes("go-on");
-    let bytes = |file: &str| read(group.join(WORKERS).join(file)).parse::<u64>().unwrap();
-    let mut starter = Starter::with_groups(&program);
+    let mut starter = Starter::with(&program, &["--groups", "128"]);
     let mut workers = [1, 2].map(|number| start_taker(&mut starter, number));
     for (worker, mib, how) in [(0, 200, "hidden"), (1, 60, "own"), (1, 2, "again")] {
         tell(&mut workers[worker], mib, how);
         hear(&mut workers[worker]);
     }
-    let mut has = vec![vec![1_u8; 100 * MIB as usize]];
+    resize(&group, 440);
     looks(&group, 2);
-    // Then all may have some more than they have. And then the service takes that, and some of what is kept for it.
-    let more = bytes("memory.max") - bytes("memory.current") - 14 * MIB;
-    has.push(vec![1_u8; more as usize]);
-    looks(&group, 2);
-    has.push(vec![1_u8; 22 * MIB as usize]);
+    resize(&group, 380);
     let line = starter.line();
     let start = r#"{"ended":1,"code":null,"signal":9,"memory":"#;
     assert!(line.starts_with(start), "{line}");
     looks(&group, 3);
     assert!(is_alive(&workers[1]));
-    assert!(has.iter().all(|piece| piece[0] == 1));
     fs::remove_file(program).unwrap();
 }
 
-/// Nobody can end for it then, and the kernel is not to look for one again and again: it writes a long report each time.
+/// An impossible reserve is reported both at startup and when a smaller outer cap takes effect.
+/// The 8 MiB minimum leaves room for the waiting process. A worker may need more to run.
 #[test]
 #[ignore = "needs in-groups.sh"]
-fn a_service_that_needs_all_gets_no_limit_below_what_the_next_worker_has() {
-    let name = "a_service_that_needs_all_gets_no_limit_below_what_the_next_worker_has";
+fn a_reserve_that_cannot_fit_is_reported() {
+    let name = "a_reserve_that_cannot_fit_is_reported";
     let Some(group) = inside() else {
-        return Case::new("all", 300).run(name);
+        return Case::new("floor", 300).run(name);
     };
-    // Before the starter comes, and after.
-    for mib in [280, 200] {
-        let mut has = vec![vec![1_u8; mib * MIB as usize]];
-        let starter = Starter::with_groups(YES);
+    for initial in [300, 400] {
+        resize(&group, initial);
+        let mut starter = Starter::with(WORKER, &["--groups", "300"]);
+        if initial == 400 {
+            seat_of(&starter);
+            assert_eq!(budget(&group), 100 * MIB);
+            resize(&group, 304);
+        }
+        let warning = starter.line();
+        assert!(warning.starts_with(r#"{"gap":"floor","#), "{warning}");
+        assert!(warning.contains("keepForServiceMiB") && warning.contains("8 MiB"));
+        assert_eq!(budget(&group), 8 * MIB);
         seat_of(&starter);
-        has.push(vec![1_u8; (285 - mib) * MIB as usize]);
-        looks(&group, 2);
-        let number = |file: &str| read(group.join(WORKERS).join(file)).parse::<u64>().unwrap();
-        assert!(number("memory.max") >= number("memory.current"));
-        let events = read(group.join(WORKERS).join("memory.events"));
-        assert!(events.contains("oom 0"), "{events}");
-        assert!(has.iter().all(|piece| piece[0] == 1));
+        resize(&group, 400);
+        until(|| budget(&group) == 100 * MIB);
+        starter.start(1).greets();
+        drop(starter.orders.take());
+        assert!(starter.process.wait().unwrap().success());
     }
 }
 
@@ -1488,8 +1496,8 @@ fn the_largest_of_all_workers_ends_whoever_has_started_it() {
     };
     let program = takes("whoever");
     let mut starters = [
-        Starter::with_groups(&program),
-        Starter::with_groups(&program),
+        Starter::with(&program, &["--groups", "128"]),
+        Starter::with(&program, &["--groups", "128"]),
     ];
     let mut workers = Vec::new();
     for (starter, mib) in starters.iter_mut().zip([60, 150]) {
@@ -1501,12 +1509,7 @@ fn the_largest_of_all_workers_ends_whoever_has_started_it() {
     }
     let is_common = group_of(workers[0].id) == group.join(WORKERS).join("common");
     assert_eq!(is_common, read(group.join("cgroup.max.descendants")) == "3");
-    let mut has = vec![vec![1_u8; 200 * MIB as usize]];
-    while is_alive(&workers[0]) && is_alive(&workers[1]) {
-        has.push(vec![1_u8; 6 * MIB as usize]);
-        // Of both: one of the two may look twice before the other.
-        looks(&group, 3);
-    }
+    resize(&group, 320);
     let line = starters[1].line();
     assert!(
         line.starts_with(r#"{"ended":1,"code":null,"signal":9,"memory":"#),
@@ -1514,7 +1517,6 @@ fn the_largest_of_all_workers_ends_whoever_has_started_it() {
     );
     looks(&group, 3);
     assert!(is_alive(&workers[0]));
-    assert!(has.iter().all(|piece| piece[0] == 1));
     fs::remove_file(program).unwrap();
 }
 
@@ -1570,7 +1572,7 @@ fn what_workers_have_read_of_files_takes_nothing_from_the_service() {
         return case.run(name);
     };
     let program = takes("kept");
-    let mut starter = Starter::with_groups(&program);
+    let mut starter = Starter::with(&program, &["--groups", "460"]);
     let (mut worker, _) = start_and_hear(&mut starter, 1);
     hear(&mut worker);
     let file = NotInMemory::new(1, 60);
@@ -1579,7 +1581,7 @@ fn what_workers_have_read_of_files_takes_nothing_from_the_service() {
     hear(&mut worker);
     looks(&group, 3);
     tell(&mut worker, 46, "own");
-    // It has that, or it has ended for it. Then the service takes less than what is kept for it, before the next look.
+    // Even if the kernel takes the files back, 46 MiB exceeds the fixed 40 MiB.
     let _ = worker.waiting("stdout").read(&mut [0; 3]).unwrap();
     has.push(vec![1_u8; 12 * MIB as usize]);
     let line = starter.line();
@@ -1599,15 +1601,15 @@ fn a_worker_may_have_half_of_a_new_limit() {
     let program = takes("half-new");
     let mut starter = Starter::with_groups(&program);
     let mut worker = start_taker(&mut starter, 1);
-    fs::write(group.join("memory.max"), (900 * MIB).to_string()).unwrap();
-    until(|| read(group.join(SERVICE).join("memory.max")) == (900 * MIB).to_string());
+    resize_and_observe(&group, 900);
+    assert_eq!(budget(&group), (900 - 48) * MIB);
     tell(&mut worker, 200, "own");
     hear(&mut worker);
     // Less than an eighth is left.
     let has = vec![1_u8; 600 * MIB as usize];
-    for _ in 0..200 {
-        assert!(!wait_for(&starter), "{}", starter.line());
-    }
+    looks(&group, 2);
+    tell(&mut worker, 0, "own");
+    hear(&mut worker);
     let _next = start_taker(&mut starter, 2);
     assert!(has.iter().all(|byte| *byte == 1));
     fs::remove_file(program).unwrap();
@@ -1626,20 +1628,16 @@ fn a_worker_that_has_ended_is_not_ended_again() {
     let mut starter = Starter::with_groups(&program);
     let mut worker = starter.start_without_answers(1);
     hear(&mut worker);
-    let before = vec![1_u8; 40 * MIB as usize];
     looks(&group, 2);
     let own = group_of(worker.id);
     tell(&mut worker, 500, "hidden");
     until(|| worker.state() == Some('Z'));
     let limit: u64 = read(own.join("memory.max")).parse().unwrap();
-    // First it could have more, then less than half, and then there is too little for the service at each look.
-    assert_eq!(before[0], 1);
-    drop(before);
-    looks(&group, 2);
-    let mut has = vec![vec![1_u8; 200 * MIB as usize]];
-    looks(&group, 2);
-    has.push(vec![1_u8; 285 * MIB as usize]);
-    looks(&group, 3);
+    // The new limits must not replace the one that ended this worker.
+    for outer in [700, 300, 100] {
+        resize_and_observe(&group, outer);
+        assert_eq!(budget(&group), (outer - 48) * MIB);
+    }
     assert_eq!(worker.state(), Some('Z'));
     for _ in 0..3 {
         starter.answer("NODE_HANDLE_ACK");
@@ -1651,7 +1649,6 @@ fn a_worker_that_has_ended_is_not_ended_again() {
     let filled = filled.unwrap_or_else(|| panic!("{line}"));
     // The kernel keeps whole pages of it.
     assert_eq!(filled / 4096, limit / 4096);
-    assert!(has.iter().all(|piece| piece[0] == 1));
     fs::remove_file(program).unwrap();
 }
 
@@ -1836,6 +1833,43 @@ fn a_service_that_was_started_in_a_group_below_stays_there() {
     assert_eq!(group_of(std::process::id()), group.join("main"));
     assert_eq!(group_of(worker.id).parent().unwrap(), group.join(WORKERS));
     assert_eq!(children(&group), [WORKERS, "main"]);
+}
+
+/// The first to take the setup lock decides, even when neither has a worker yet.
+#[test]
+#[ignore = "needs in-groups.sh"]
+fn simultaneous_requests_adopt_one_reserve_even_after_a_resize() {
+    let name = "simultaneous_requests_adopt_one_reserve_even_after_a_resize";
+    let Some(group) = inside() else {
+        return Case::new("agreement", 700).run(name);
+    };
+    let mut starters = ["128", "256"].map(|mib| Starter::with(WORKER, &["--groups", mib]));
+    let mut workers = Vec::new();
+    let mut warnings = Vec::new();
+    for starter in &mut starters {
+        let (mut worker, gap) = start_and_hear(starter, 1);
+        worker.greets();
+        assert_eq!(starter.no_groups, None);
+        workers.push(worker);
+        warnings.push(gap);
+    }
+    let active = 700 - budget(&group) / MIB;
+    assert!([128, 256].contains(&active));
+    for (requested, warning) in [128, 256].into_iter().zip(warnings) {
+        if requested == active {
+            assert_eq!(warning, None);
+        } else {
+            let warning = warning.unwrap();
+            assert!(warning.starts_with(r#"{"gap":"reserve","#), "{warning}");
+            assert!(warning.contains(&format!("requested {requested} MiB")));
+            assert!(warning.contains(&format!("use {active} MiB")));
+        }
+    }
+    resize(&group, 600);
+    for starter in &mut starters {
+        starter.start(2).greets();
+        assert_eq!(budget(&group), (600 - active) * MIB);
+    }
 }
 
 /// Several in one service, or in several services of one container.

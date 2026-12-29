@@ -49,7 +49,7 @@ pub enum Fullest {
 }
 
 impl WorkerGroups {
-    pub fn new(_: u32, _: u64) -> Result<Self, String> {
+    pub fn new(_: u32, _: u64, _: u32) -> Result<Self, String> {
         Err("macOS has none".into())
     }
 
@@ -62,6 +62,14 @@ impl WorkerGroups {
     }
 
     pub fn bound(&mut self) -> io::Result<()> {
+        match *self {}
+    }
+
+    pub fn different_reserve(&self) -> Option<String> {
+        match *self {}
+    }
+
+    pub fn at_floor(&self) -> bool {
         match *self {}
     }
 

@@ -70,7 +70,7 @@ const limitNames = Object.keys(limitRanges);
 const setupLimitNames = Object.keys(setupLimitRanges);
 
 /** `mostTenants` and `textRoom` are for tests: see process.ts. */
-export type PoolOptions = { readonly shared: boolean; readonly keepReady: KeepReady; readonly cacheDirectory: string | undefined; readonly memoryGroups: boolean; readonly mostTenants?: number; readonly textRoom?: TextRoom } & { readonly [name in keyof typeof poolRanges]: number };
+export type PoolOptions = { readonly shared: boolean; readonly keepReady: KeepReady; readonly cacheDirectory: string | undefined; readonly keepForServiceMiB: number | undefined; readonly mostTenants?: number; readonly textRoom?: TextRoom } & { readonly [name in keyof typeof poolRanges]: number };
 
 /** All that `run` was given, read, checked and copied. */
 export interface RunRequest {
@@ -98,13 +98,27 @@ export function readPoolOptions(options: IsotapeOptions): PoolOptions {
   if (cacheDirectory !== undefined && (typeof cacheDirectory !== "string" || cacheDirectory === "" || cacheDirectory.includes("\0"))) {
     throw wrong("cacheDirectory", cacheDirectory, "a string, the path of a directory");
   }
-  if (typeof memoryGroups !== "boolean") throw wrong("memoryGroups", memoryGroups, "true or false");
+  let keepForServiceMiB: number | undefined;
+  if (memoryGroups !== false) {
+    if (typeof memoryGroups !== "object" || memoryGroups === null || !isPlain(Object.getPrototypeOf(memoryGroups))) {
+      throw wrong("memoryGroups", memoryGroups, "false or `{ keepForServiceMiB: 512 }`");
+    }
+    for (const key of Reflect.ownKeys(memoryGroups)) {
+      if (key !== "keepForServiceMiB") {
+        throw badOption(`\`memoryGroups.${cut(String(key))}\` is not an option. Allowed: keepForServiceMiB.`);
+      }
+    }
+    keepForServiceMiB = Object.hasOwn(memoryGroups, "keepForServiceMiB") ? memoryGroups.keepForServiceMiB : undefined;
+    if (keepForServiceMiB === undefined || !Number.isInteger(keepForServiceMiB) || keepForServiceMiB < 1 || keepForServiceMiB > 2 ** 32 - 1) {
+      throw wrong("memoryGroups.keepForServiceMiB", keepForServiceMiB, "a whole number from 1 to 4294967295");
+    }
+  }
   return {
     shared: placement === "shared-process",
     keepReady,
     // Now: the service may change its working directory later.
     cacheDirectory: cacheDirectory === undefined ? undefined : resolve(cacheDirectory),
-    memoryGroups,
+    keepForServiceMiB,
     ...readNumbers(options, "", { ...poolRanges, maxProcesses: [placesFor(totalmem(), process.constrainedMemory()), 1, MAX_MS] }),
   };
 }
