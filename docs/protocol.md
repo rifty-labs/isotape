@@ -574,18 +574,20 @@ the group of the service, such as a systemd unit or a container
   the worker has ended. The process ahead is one more, with some 100 KiB of its own, and its group is one more. For a look, `/proc/meminfo`, three files of each group with a limit and one of each other, two files of the service, two files of all workers twice, the two limits that `isotape-service` has a copy of, one file for each worker, a write for all, and one for each worker whose limit
   has changed. For a worker with more than 1/32 of all, and for each when no more than 2/32 are left for all, one file more. On a machine with swap `memory.swap.max` of each group around the service up to the first that is 0, mostly one file. One more for a worker with no more than 8 MiB whose limit changes, to see whether it has ended. If what the rest has differs by more than a quarter of what is kept for the service from what is believed, `/proc/meminfo` and the files of the groups with a limit, of the service and of all workers are read up to eight times. On a machine where other programs take and give back much memory that is the usual case, also for a start: some 100 calls more, which took less than a millisecond. While there is no worker it looks every two seconds, because `isotape-service` has a copy of the limit. The files stay open.
 
-**Large pipes**, only on macOS. A pair of sockets there has room for 8 KiB each way, so an input of 32 MiB took more than 4000 writes,
-and the service's event loop had to come round for most of them. It goes by the socket that is written to (`SO_SNDBUF`). So the starter
+**Large pipes**, only on macOS. A pair of sockets there has room for 8 KiB each way, so an input of 32 MiB took more than 5000 writes,
+and about one in five found no room and had to wait for the service's event loop to come round. It goes by the socket that is written to (`SO_SNDBUF`). So the starter
 gives two sockets of a new worker room for 128 KiB before anything else has them: the service's end of the input, and the worker's end of the output.
 
 - *What it costs.* What nobody has read yet lies in memory that the kernel has for all sockets of the machine, those of its network too. A
-  worker that a program has taken over can keep both of its pipes full. In the worst case we found, that memory is about five times
-  the bytes: 1.3 MB for such a worker, and 75 KB for one with 8 KiB. It cannot raise the room: its sandbox ends it for the call.
-- *The bound.* So not every worker gets it, only as many at a time as can hold an eighth of that memory together in the worst case, going by
+  worker that a program has taken over can keep all three of its pipes full, and the input in both directions. In the worst case we found,
+  that memory is about five times the bytes: 1.4 MB for a worker with large pipes, and 150 KB for one with 8 KiB. It cannot raise the room: its
+  sandbox ends it for the call.
+- *The bound.* So not every worker gets it, only as many at a time as can hold an eighth of that memory together in their large pipes in the worst case, going by
   its blocks of 2 KiB and `kern.ipc.nmbclusters`: 10 on a Mac with 8 GB, 21 with 16, 42 with 32 or more. The others keep 8 KiB, and are only
-  slower. With the default options and all workers hostile that makes at most a quarter of these blocks for one `Isotape`, also while
-  setups run, and less than half for two. With 8 KiB for all it was up to 12 and 24 %. The eighth is for each
-  `Isotape`, because each has a starter of its own: several on one small Mac add up. If the system does not say how much there is, nobody gets it.
+  slower. With the default options and all workers hostile, all pipes of one `Isotape` together hold at most 31 % of these blocks on a Mac with
+  8 GB or more, also while setups run, and 37 % on a machine with 7 GB. With 8 KiB for all it was up to 19 and 26 %. The eighth is for each
+  `Isotape`, because each has a starter of its own. So several on one Mac add up, and two can hold twice as much: up to 61 % with
+  8 GB or more. A worker that a program has taken over can [outlive a starter that was killed](api.md#life-cycle), and what it holds then comes on top. If the system does not say how much there is, nobody gets it.
 - *Who gets it.* The first ones, and no place moves to another worker. A place is free again when the process has ended and the service
   has closed its ends of the pipes, which it says with order 5: until then what the worker wrote can still lie there. An order 5 for a worker
   that has not ended ends the starter.

@@ -3,7 +3,7 @@
 //! A pair of sockets has room for 8 KiB there. A long input then takes thousands of writes, with the service's event loop
 //! between them. More room costs protection: what nobody has read lies in blocks that all sockets of the machine share, those of
 //! its network too, and a worker that a program has taken over can fill its pipes and leave them so. So only the first workers
-//! get it, and all that they can hold together is a small part of these blocks.
+//! get it, and all that these pipes can hold together is a small part of these blocks.
 
 use std::collections::HashSet;
 use std::io;
@@ -17,7 +17,7 @@ pub const ROOM: libc::c_int = 128 * 1024;
 const LEAST_IN_A_BLOCK: usize = 513;
 /// The pipes with such room: the input of a worker, and its output.
 const PIPES: usize = 2;
-/// All workers with such pipes together can hold one of so many blocks.
+/// In such pipes all workers together can hold one of so many blocks. What fits into their other pipes comes on top, as for every worker.
 const PART: usize = 8;
 
 /// Who has them.

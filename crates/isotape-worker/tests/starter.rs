@@ -1964,8 +1964,8 @@ fn a_worker_that_lives_does_not_give_its_place_back() {
     starter.assert_refuses("worker 1 has not ended");
 }
 
-/// With the room that the system gives by itself each write takes 8 KiB at most, so there are 4096 or more, and the event loop
-/// of the service has to come round for nearly each.
+/// With the room that the system gives by itself each write takes 8 KiB at most, so there are 4096 or more, and for many the
+/// event loop of the service has to come round first.
 #[cfg(target_os = "macos")]
 #[test]
 fn a_long_input_goes_to_a_worker_in_few_writes() {
