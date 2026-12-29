@@ -90,7 +90,12 @@ fn held(status: &[u8], names: &[&str]) -> io::Result<u64> {
                 let number = str::from_utf8(rest).ok()?.trim().strip_suffix(" kB")?;
                 number.parse::<u64>().ok()
             })
-            .ok_or_else(|| invalid(&format!("/proc/self/status does not say {name}")))?;
+            .ok_or_else(|| {
+                invalid(&format!(
+                    "/proc/self/status does not say {}",
+                    name.trim_end_matches(':')
+                ))
+            })?;
     }
     Ok(kib * 1024)
 }
@@ -118,6 +123,16 @@ mod tests {
             let error = held(status, NAMES).unwrap_err().to_string();
             assert!(error.contains(missing), "{error}");
         }
+    }
+
+    /// `/proc` is there, so to mount it would not help.
+    #[test]
+    fn an_older_gvisor_is_refused_with_the_line_and_the_release_it_takes() {
+        let missing = held(b"VmRSS:\t 1 kB\n", NAMES_IN_GVISOR).unwrap_err();
+        let said = crate::Unavailable::Proc(missing).to_string();
+        assert!(said.contains("does not say VmSwap"), "{said}");
+        assert!(said.contains("gVisor from December 2026"), "{said}");
+        assert!(!said.contains("Mount"), "{said}");
     }
 
     #[test]

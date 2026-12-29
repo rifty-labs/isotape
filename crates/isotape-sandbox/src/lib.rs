@@ -154,8 +154,8 @@
 //!
 //! # gVisor
 //!
-//! gVisor (`runsc`) runs a container on a kernel of its own that stands in for Linux. The lock holds there: the same filter, the same
-//! end by SIGSYS, and other processes cannot read the memory of this one. Seen with release-20261228.0. One before December 2026 does not
+//! gVisor (`runsc`) runs a container on a kernel of its own that stands in for Linux. Seen there with release-20261228.0: the
+//! same filter, the same end by SIGSYS, and other processes cannot read the memory of this one. One before December 2026 does not
 //! say what [`OwnMemory`] needs, and the lock fails. Two things come another way:
 //!
 //! - **Where the environment is**: `/proc/self/stat` says 0 there. So each program that uses this crate notes the place before `main`, by
@@ -511,7 +511,7 @@ pub enum Unavailable {
     NotAlone,
     /// [`lock_down`] was called on a thread other than the first one.
     NotMainThread,
-    /// `/proc/self` cannot be read, so descriptors and environment cannot be found.
+    /// `/proc/self` cannot be read or leaves something out, so descriptors, environment or memory cannot be found.
     Proc(io::Error),
     /// The system refused one of the settings that go with the filter.
     Setting {
@@ -548,6 +548,12 @@ impl fmt::Display for Unavailable {
             Self::NotMainThread => f.write_str(
                 "it has to be set up on the main thread of the worker. This is a mistake in \
                  isotape, please report it",
+            ),
+            // It could be read, and leaves something out.
+            Self::Proc(error) if error.kind() == io::ErrorKind::InvalidData => write!(
+                f,
+                "{error}. isotape needs Linux 4.18 or newer, or a release of gVisor from December 2026 \
+                 or later"
             ),
             Self::Proc(error) => write!(
                 f,
