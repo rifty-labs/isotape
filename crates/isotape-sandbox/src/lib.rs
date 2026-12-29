@@ -159,7 +159,8 @@
 //! say what [`OwnMemory`] needs, and the lock fails. Two things come another way:
 //!
 //! - **Where the environment is**: `/proc/self/stat` says 0 there. So each program that uses this crate notes the place before `main`, by
-//!   the list of variables that the kernel gave it. That is used only where the kernel says 0. Needs glibc, as isotape does.
+//!   the list of variables that the kernel gave it. That is used only where the kernel says 0. If a library has changed the list
+//!   before, the place is not known, and the lock fails. Needs glibc, as isotape does.
 //! - **What the process has**: `VmRSS` and `VmSwap`. That is more than on Linux and never less: shared memory counts too, and
 //!   pieces of 2 MiB as a whole.
 //!

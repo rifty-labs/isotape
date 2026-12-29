@@ -31,57 +31,73 @@ pub(super) fn environment_at_first() -> Option<Range<usize>> {
     })
 }
 
-/// Before `main`, and so before anybody could change a variable: then the list points to the new text, and the old one is still in memory.
+/// Before `main`, and so before the program can change a variable. A library that is loaded with it could have: see [`place_of`].
 ///
 /// # Safety
 ///
 /// As for [`place_of`].
 unsafe extern "C" fn find_environment(
-    _: c_int,
-    _: *const *const c_char,
+    count: c_int,
+    arguments: *const *const c_char,
     variables: *const *const c_char,
 ) {
     // SAFETY: the contract is the same.
-    if let Some(place) = unsafe { place_of(variables) } {
+    if let Some(place) = unsafe { place_of(count, arguments, variables) } {
         START.store(place.start, Ordering::Relaxed);
         LENGTH.store(place.len(), Ordering::Relaxed);
         IS_FOUND.store(true, Ordering::Relaxed);
     }
 }
 
-/// None if the texts do not lie one behind the other, as the kernel lays them: whoever has made that list, what is in the holes is not known.
+/// None if `variables` is not the list that the kernel made, with all that was in it: then nobody knows where the rest is. The kernel lays
+/// the list right behind that of the arguments, the texts right behind theirs and without holes, and behind the list a number that is not 0.
+/// Who changes a variable moves the list, or puts a text from elsewhere into it. Who takes one away moves the others up, and
+/// a second null stands at the end.
 ///
 /// # Safety
 ///
-/// `variables` is a list of pointers to texts that end with a zero, with a null after the last.
-unsafe fn place_of(variables: *const *const c_char) -> Option<Range<usize>> {
-    let mut place: Option<Range<usize>> = None;
-    let mut next = variables;
+/// `arguments` are the `count` arguments of this program, as the kernel has laid them. `variables` may be anything.
+unsafe fn place_of(
+    count: c_int,
+    arguments: *const *const c_char,
+    variables: *const *const c_char,
+) -> Option<Range<usize>> {
+    let last = usize::try_from(count).ok()?.checked_sub(1)?;
+    // SAFETY: there are `count` pointers, and a null behind them.
+    let mut next = unsafe { arguments.add(last + 2) };
+    if variables != next {
+        return None;
+    }
+    // SAFETY: it is one of the arguments.
+    let text = unsafe { *arguments.add(last) };
+    // SAFETY: each argument is a text with a zero at its end.
+    let start = text.addr() + unsafe { CStr::from_ptr(text) }.to_bytes_with_nul().len();
+    let mut end = start;
     loop {
-        // SAFETY: the list has not ended yet, so there is one more pointer.
+        // SAFETY: this is the list that the kernel made, and it has not ended yet.
         let text = unsafe { *next };
+        // SAFETY: behind each pointer of the list there is one more, or the null, and behind the null what the kernel says of the system.
+        next = unsafe { next.add(1) };
         if text.is_null() {
-            return Some(place.unwrap_or(0..0));
+            break;
         }
-        // SAFETY: it is a text of the list.
-        let length = unsafe { CStr::from_ptr(text) }.to_bytes_with_nul().len();
-        let start = text.addr();
-        let place = place.get_or_insert(start..start);
-        if place.end != start {
+        if text.addr() != end {
             return None;
         }
-        place.end += length;
-        // SAFETY: behind a text there is one more pointer, or the null.
-        next = unsafe { next.add(1) };
+        // SAFETY: it lies where the kernel has laid a text, and that ends with a zero.
+        end += unsafe { CStr::from_ptr(text) }.to_bytes_with_nul().len();
     }
+    // SAFETY: as above.
+    let is_whole = !unsafe { *next }.is_null();
+    is_whole.then_some(start..end)
 }
 
 /// The C library calls what stands in this section before `main`, lowest number first, and those without a number last. That it gives them the
 /// arguments and the variables is its own custom (glibc). Rust's standard library takes the arguments in the same way, with number 99.
 #[cfg(target_env = "gnu")]
 #[used]
-// SAFETY: the section holds pointers to functions, and glibc calls them with these three arguments: the third is the list that the
-// kernel made.
+// SAFETY: the section holds pointers to functions, and glibc calls them with these three arguments: the first two are those of the kernel, the
+// third is what `environ` is at that moment.
 #[unsafe(link_section = ".init_array.00098")]
 static BEFORE_MAIN: unsafe extern "C" fn(c_int, *const *const c_char, *const *const c_char) =
     find_environment;
@@ -93,18 +109,51 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_list_with_holes_is_not_the_kernel_s() {
-        let texts = b"A=1\0B=\0hole\0C=3\0";
+    fn only_the_whole_list_of_the_kernel_counts() {
+        let texts = b"program\0-x\0A=1\0B=\0C=3\0";
         let at = |place: usize| texts[place..].as_ptr().cast::<c_char>();
-        let start = texts.as_ptr().addr();
-        for (list, place) in [
-            (&[at(0), at(4), ptr::null()][..], Some(start..start + 7)),
-            (&[at(0), at(4), at(12), ptr::null()], None),
-            (&[at(4), at(0), ptr::null()], None),
-            (&[ptr::null()], Some(0..0)),
+        let [program, x, a, b, c] = [0, 8, 11, 15, 18].map(at);
+        let elsewhere = c"A=2".as_ptr();
+        let null = ptr::null();
+        // What the kernel says of the system begins with a number.
+        let number = ptr::without_provenance(33);
+        let place = |list: &[*const c_char], count: c_int, variables: usize| {
+            let list = list.as_ptr();
+            // SAFETY: each has two arguments and a null, then texts, a null and one more. `count` is no more than two.
+            unsafe { place_of(count, list, list.wrapping_add(variables)) }
+        };
+        let start = texts.as_ptr().addr() + 11;
+        let whole = [program, x, null, a, b, c, null, number];
+        assert_eq!(place(&whole, 2, 3), Some(start..start + 11));
+        let none = [program, x, null, null, number];
+        assert_eq!(place(&none, 2, 3), Some(start..start));
+        for (what, list) in [
+            (
+                "without the first",
+                &[program, x, null, b, c, null, null][..],
+            ),
+            ("without one between", &[program, x, null, a, c, null, null]),
+            ("without the last", &[program, x, null, a, b, null, null]),
+            ("without any", &[program, x, null, null, null]),
+            (
+                "another first",
+                &[program, x, null, elsewhere, b, c, null, number],
+            ),
+            (
+                "another last",
+                &[program, x, null, a, b, elsewhere, null, number],
+            ),
+            (
+                "another one alone",
+                &[program, x, null, elsewhere, null, number],
+            ),
         ] {
-            // SAFETY: each is a list of texts with a null at its end.
-            assert_eq!(unsafe { place_of(list.as_ptr()) }, place);
+            assert_eq!(place(list, 2, 3), None, "{what}");
         }
+        assert_eq!(place(&whole, 2, 4), None, "a list at another place");
+        assert_eq!(place(&whole, 0, 3), None, "no argument");
+        // SAFETY: the arguments are as above.
+        let cleared = unsafe { place_of(2, whole.as_ptr(), ptr::null()) };
+        assert_eq!(cleared, None, "no list at all");
     }
 }
