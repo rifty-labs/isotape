@@ -32,7 +32,8 @@ and time zones, and 1 for isotape itself. These are optional packages, so do not
 you bundle your service, leave `isotape` out of the bundle.
 
 For TypeScript, install `@types/node` as a development dependency and include `"node"` in `compilerOptions.types`
-in your `tsconfig.json`.
+in your `tsconfig.json`. The examples after the first use TypeScript. Save one as `example.mts` so Node treats it
+as an ES module even in a CommonJS project.
 
 ## A first program
 
