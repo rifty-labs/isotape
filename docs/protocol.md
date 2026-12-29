@@ -365,8 +365,9 @@ the numbers of the workers up and uses none again.
 |---|---|---|
 | 0 | kill the worker, if it has not ended | `{"killed":n}` |
 | 1, 2, 3 | start a worker: `serve`, `serve --ahead`, `serve --shared-process` | `{"started":n,"pid":p,"file":f}` and its pipes, or `{"refused":n,"error":errno}`, with 0 for an error that has no number |
+| 5 | on macOS: the pipes of this worker, which has ended, are closed. See "Large pipes" below | none |
 
-Every order has its answer, and that to an order to kill waits until the pipes of the worker have arrived. If an answer is
+Every other order has its answer, and that to an order to kill waits until the pipes of the worker have arrived. If an answer is
 missing for 30 seconds, the service kills the starter. So the starter need not notice if Node does not confirm a pipe. Anything
 else than these orders, such as the number of a worker that is there, ends it with a line that says why.
 
@@ -576,12 +577,37 @@ the group of the service, such as a systemd unit or a container
   the worker has ended. The process ahead is one more, with some 100 KiB of its own, and its group is one more. For a look, `/proc/meminfo`, three files of each group with a limit and one of each other, two files of the service, two files of all workers twice, the two limits that `isotape-service` has a copy of, one file for each worker, a write for all, and one for each worker whose limit
   has changed. For a worker with more than 1/32 of all, and for each when no more than 2/32 are left for all, one file more. On a machine with swap `memory.swap.max` of each group around the service up to the first that is 0, mostly one file. One more for a worker with no more than 8 MiB whose limit changes, to see whether it has ended. If what the rest has differs by more than a quarter of what is kept for the service from what is believed, `/proc/meminfo` and the files of the groups with a limit, of the service and of all workers are read up to eight times. On a machine where other programs take and give back much memory that is the usual case, also for a start: some 100 calls more, which took less than a millisecond. While there is no worker it looks every two seconds, because `isotape-service` has a copy of the limit. The files stay open.
 
+**Large pipes**, only on macOS. A pair of sockets there has room for 8 KiB each way, so an input of 32 MiB took more than 5000 writes,
+and about one in five found no room and had to wait for the service's event loop to come round. It goes by the socket that is written to (`SO_SNDBUF`). So the starter
+gives two sockets of a new worker room for 128 KiB before anything else has them: the service's end of the input, and the worker's end of the output.
+
+- *What it costs.* What nobody has read yet lies in memory that the kernel has for all sockets of the machine, those of its network too. A
+  worker that a program has taken over can keep all three of its pipes full, and the input in both directions. In the worst case we found,
+  that memory is about five times the bytes: 1.4 MB for a worker with large pipes, and 150 KB for one with 8 KiB. It cannot raise the room: its
+  sandbox ends it for the call.
+- *The bound.* So not every worker gets it, only as many at a time as can hold an eighth of that memory together in their large pipes in the worst case, going by
+  its blocks of 2 KiB and `kern.ipc.nmbclusters`: 10 on a Mac with 8 GB, 21 with 16, 42 with 32 or more. The others keep 8 KiB, and are only
+  slower. With the default options and all workers hostile, all pipes of one `Isotape` together hold at most 31 % of these blocks on a Mac with
+  8 GB or more, also while setups run, and 37 % on a machine with 7 GB. With 8 KiB for all it was up to 19 and 26 %.
+- *Several add up.* The eighth is for each `Isotape`, because each has a starter of its own. With 8 GB or more two can hold up to 61 %
+  of the blocks, three up to 91 %, and four all of them. With 7 GB two can hold 74 %, and three all. If all are used up, other connections of the
+  machine find no room either. So have few `Isotape` on a small Mac, best one for all tenants.
+- *Calculated and measured.* These shares are calculated. Measured is one `Isotape` on a machine with 7 GB and 129 workers, all pipes full: 36 %, and new
+  connections still worked.
+- *What is not counted.* A worker that a program has taken over can [outlive a starter that was killed](api.md#life-cycle), and what it holds then comes on top.
+- *If the system does not say* how much there is, nobody gets large pipes.
+- *Who gets it.* The first ones, and no place moves to another worker. A place is free again when the process has ended and the service
+  has closed its ends of the pipes, which it says with order 5: until then what the worker wrote can still lie there. An order 5 for a worker
+  that has not ended ends the starter.
+- *If the system gives less* than 128 KiB, or refuses, the worker works with what there is. Nobody is told, because nothing is weaker, only slower: `sysctl
+  kern.ipc.maxsockbuf` says what the most is.
+
 **Open files.** On Linux a worker may have 16,384 files open at most, or as many as the service if that is less (`RLIMIT_NOFILE`, set before
 the worker is a program, so it cannot raise it). It would inherit the number of the service otherwise, which can be a million, and the kernel has
 about 2 KiB for each that count for no process. An honest worker has its three pipes and one file for each handle to shared bytes. macOS keeps the inherited number.
 
 **Killing** cannot hit a stranger. The starter is the parent, and the system gives the id of a child to nobody else before the
-parent has asked how it ended. After that the starter forgets the number, and an order for it does nothing.
+parent has asked how it ended. After that an order to kill it does nothing.
 
 `f` is `true` if the worker has the file. If the starter cannot open it, the worker starts without, and `f` is `false`.
 
