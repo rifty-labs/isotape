@@ -642,7 +642,13 @@ impl Starter {
 
     /// Linux can remove a process from cgroup.procs before its memory is back.
     /// Its threads still count in pids.current, as can a zombie awaiting acknowledgement.
-    fn wait_for_memory(&mut self, check: Check, missing: bool) -> bool {
+    fn wait_for_memory(
+        &mut self,
+        check: Check,
+        missing: bool,
+        _largest: Option<u32>,
+        _still_present: bool,
+    ) -> bool {
         if !missing {
             self.memory_due = None;
             return false;
@@ -703,7 +709,8 @@ impl Starter {
                 most.and_then(|(id, bytes)| {
                     let number = *self.workers.iter().find(|(_, one)| one.id == id)?.0;
                     self.memory_due = due;
-                    (!self.wait_for_memory(check, missing > 0)).then_some((number, bytes))
+                    (!self.wait_for_memory(check, missing > 0, Some(number), true))
+                        .then_some((number, bytes))
                 })
             }
             system::Fullest::Other => None,
@@ -1594,24 +1601,45 @@ mod tests {
         let mut starter = Starter::new("/bin/cat".into(), service, 100, None, None);
         let first = starter.looked;
         let pause = starter.pause;
-        assert!(starter.wait_for_memory(Check::Renewal, true));
-        assert!(starter.wait_for_memory(Check::Scheduled, true));
+        assert!(starter.wait_for_memory(Check::Renewal, true, Some(1), true));
+        assert!(starter.wait_for_memory(Check::Scheduled, true, Some(1), true));
 
         // Each cancelled start leaves the queue free for another immediate look.
         starter.looked = first + pause / 2;
-        assert!(starter.wait_for_memory(Check::ForRoom, true));
-        assert!(starter.wait_for_memory(Check::Renewal, true));
+        assert!(starter.wait_for_memory(Check::ForRoom, true, Some(1), true));
+        assert!(starter.wait_for_memory(Check::Renewal, true, Some(1), true));
         starter.looked = first + pause;
-        assert!(starter.wait_for_memory(Check::Renewal, true));
-        assert!(!starter.wait_for_memory(Check::ForRoom, true));
+        assert!(starter.wait_for_memory(Check::Renewal, true, Some(1), true));
+        assert!(!starter.wait_for_memory(Check::ForRoom, true, Some(1), true));
 
         // A new mismatch gets its own wait. Recovery ends it even on a renewal.
-        assert!(starter.wait_for_memory(Check::ForRoom, true));
-        assert!(!starter.wait_for_memory(Check::Renewal, false));
+        assert!(starter.wait_for_memory(Check::ForRoom, true, Some(1), true));
+        assert!(!starter.wait_for_memory(Check::Renewal, false, Some(1), true));
         starter.looked += pause;
-        assert!(starter.wait_for_memory(Check::Scheduled, true));
+        assert!(starter.wait_for_memory(Check::Scheduled, true, Some(1), true));
         starter.looked += pause;
-        assert!(!starter.wait_for_memory(Check::Scheduled, true));
+        assert!(!starter.wait_for_memory(Check::Scheduled, true, Some(1), true));
+    }
+
+    #[test]
+    fn only_the_first_departure_can_extend_a_common_memory_wait() {
+        let (service, _hears) = UnixStream::pair().unwrap();
+        let mut starter = Starter::new("/bin/cat".into(), service, 100, None, None);
+        let pause = starter.pause;
+        // A change of rank, even to a worker of another starter, buys no extra wait.
+        assert!(starter.wait_for_memory(Check::Scheduled, true, Some(1), true));
+        starter.looked += pause;
+        assert!(starter.wait_for_memory(Check::ForRoom, true, None, true));
+        assert!(!starter.wait_for_memory(Check::Scheduled, true, Some(2), true));
+
+        // This time the worker that was largest actually left. A renewal does not
+        // spend its interval, and the next departure does not buy a third one.
+        assert!(starter.wait_for_memory(Check::Scheduled, true, Some(1), true));
+        starter.looked += pause;
+        assert!(starter.wait_for_memory(Check::Renewal, true, Some(2), false));
+        assert!(starter.wait_for_memory(Check::Scheduled, true, Some(2), false));
+        starter.looked += pause;
+        assert!(!starter.wait_for_memory(Check::ForRoom, true, Some(3), false));
     }
 
     #[test]
