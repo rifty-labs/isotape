@@ -629,10 +629,10 @@ impl Starter {
             return Ok(());
         };
         let bounded = groups.bound();
-        let waiting = std::mem::take(&mut self.waiting_for_memory);
         let ended = if groups.is_too_much() {
-            self.end_fullest(check, waiting)
+            self.end_fullest(check)
         } else {
+            self.waiting_for_memory = false;
             Ok(())
         };
         bounded
@@ -640,8 +640,18 @@ impl Starter {
             .map_err(|error| io::Error::other(format!("how much the workers may have: {error}")))
     }
 
+    fn wait_for_memory(&mut self, check: Check, missing: bool) -> bool {
+        let waiting = std::mem::take(&mut self.waiting_for_memory);
+        if missing && !(waiting && matches!(check, Check::Scheduled)) {
+            self.waiting_for_memory = waiting || !matches!(check, Check::Renewal);
+            return true;
+        }
+        false
+    }
+
     /// One, and the next only when the memory of that one is back. If there are several starters, only the one that has it.
-    fn end_fullest(&mut self, check: Check, waiting: bool) -> io::Result<()> {
+    fn end_fullest(&mut self, check: Check) -> io::Result<()> {
+        let waiting = std::mem::take(&mut self.waiting_for_memory);
         let Some(groups) = &self.groups else {
             return Ok(());
         };
@@ -677,17 +687,14 @@ impl Starter {
                 });
                 let most = all.max_by_key(|(_, bytes)| *bytes);
                 most.and_then(|(id, bytes)| {
-                    let number = self.workers.iter().find(|(_, one)| one.id == id)?.0;
+                    let number = *self.workers.iter().find(|(_, one)| one.id == id)?.0;
                     // Linux can remove the largest worker from cgroup.procs before its memory
                     // is back. Its threads still count in pids.current. A start or end can
                     // happen just before a scheduled look. Only a look at workers starts
                     // the pause, and only a scheduled look means that pause has passed.
                     // A zombie awaiting acknowledgement can count indefinitely.
-                    if missing > 0 && !(waiting && matches!(check, Check::Scheduled)) {
-                        self.waiting_for_memory = waiting || !matches!(check, Check::Renewal);
-                        return None;
-                    }
-                    Some((*number, bytes))
+                    self.waiting_for_memory = waiting;
+                    (!self.wait_for_memory(check, missing > 0)).then_some((number, bytes))
                 })
             }
             system::Fullest::Other => None,
@@ -1557,7 +1564,45 @@ mod tests {
         starter.wait_for_room(order).unwrap();
         assert_eq!(starter.out_of_control.get(&1), Some(&("threads", 1)));
         assert_eq!(starter.waiting.len(), 1);
+        assert_eq!(starter.waiting[0].looks, 0);
+        starter.obey(KILL, 2, NO_FILE).unwrap();
+        assert!(starter.waiting.is_empty());
+        starter
+            .wait_for_room(Order {
+                number: 3,
+                sort: 0,
+                file: None,
+                looks: 0,
+            })
+            .unwrap();
+        assert_eq!(starter.waiting[0].looks, 0);
         starter.workers.remove(&1).unwrap().wait().unwrap();
+    }
+
+    #[test]
+    fn another_start_without_room_does_not_postpone_a_memory_decision() {
+        let (service, _hears) = UnixStream::pair().unwrap();
+        let mut starter = Starter::new("/bin/cat".into(), service, 100, None, None);
+        let first = starter.looked;
+        let pause = starter.pause;
+        assert!(starter.wait_for_memory(Check::Renewal, true));
+        assert!(starter.wait_for_memory(Check::Scheduled, true));
+
+        // Each cancelled start leaves the queue free for another immediate look.
+        starter.looked = first + pause / 2;
+        assert!(starter.wait_for_memory(Check::ForRoom, true));
+        assert!(starter.wait_for_memory(Check::Renewal, true));
+        starter.looked = first + pause;
+        assert!(starter.wait_for_memory(Check::Renewal, true));
+        assert!(!starter.wait_for_memory(Check::ForRoom, true));
+
+        // A new mismatch gets its own wait. Recovery ends it even on a renewal.
+        assert!(starter.wait_for_memory(Check::ForRoom, true));
+        assert!(!starter.wait_for_memory(Check::Renewal, false));
+        starter.looked += pause;
+        assert!(starter.wait_for_memory(Check::Scheduled, true));
+        starter.looked += pause;
+        assert!(!starter.wait_for_memory(Check::Scheduled, true));
     }
 
     #[test]
