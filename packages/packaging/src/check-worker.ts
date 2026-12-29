@@ -2,7 +2,7 @@
 //
 //   node src/check-worker.ts <linux-x64|darwin-arm64> <file>
 import { execFileSync } from "node:child_process";
-import { statSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { WORKER_PACKAGES } from "../../isotape/src/binary.ts";
 import { sbom } from "./sbom.ts";
 import { askWorker, faultsOfVersions, releaseVersion } from "./version.ts";
@@ -37,6 +37,10 @@ const linux: Check = (file) => {
   if (/\s\.symtab\s/.test(sections)) wrong.push("it still has its symbols");
   if (!/\s\.gnu_debuglink\s/.test(sections)) wrong.push("it does not name the file with its symbols");
   if (!/Build ID: [0-9a-f]{16,}/.test(read("--notes"))) wrong.push("it has no build id to find its symbols by");
+  // Nothing calls it, so a compiler or a linker could take it out without a word: crates/isotape-sandbox/src/linux/gvisor.rs.
+  const debug = `${file}.debug`;
+  const isNoted = existsSync(debug) && / OBJECT .*BEFORE_MAIN$/m.test(tool("readelf", "--wide", "--syms", debug));
+  if (!isNoted) wrong.push("it does not note before `main` where its environment is, or its symbols are not beside it");
   return wrong;
 };
 
