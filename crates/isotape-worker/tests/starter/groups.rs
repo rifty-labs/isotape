@@ -22,6 +22,8 @@ import mmap, os, signal, socket, threading
 signal.alarm(60)
 kept = []
 def take(mib, how):
+    if how == b"exit":
+        os._exit(0)
     if how.startswith(b"/"):
         with open(how, "rb") as file:
             for _ in range(mib):
@@ -1494,10 +1496,50 @@ fn the_largest_of_all_workers_ends_whoever_has_started_it() {
         fs::write(case.group.join("cgroup.max.descendants"), "3").unwrap();
         return case.run(name);
     };
+    resize_with_two_starters(group, Resize::Ordinary);
+}
+
+#[test]
+#[ignore = "needs in-groups.sh"]
+fn a_worker_leaving_the_common_group_costs_no_other_worker() {
+    let Some(group) = inside() else {
+        let case = Case::new("leaving-common", 500);
+        fs::write(case.group.join("cgroup.max.descendants"), "3").unwrap();
+        return case.run("a_worker_leaving_the_common_group_costs_no_other_worker");
+    };
+    resize_with_two_starters(group, Resize::OnExit);
+}
+
+#[test]
+#[ignore = "needs in-groups.sh"]
+fn two_workers_leaving_common_cost_no_other_worker() {
+    let Some(group) = inside() else {
+        let case = Case::new("two-leaving-common", 500);
+        fs::write(case.group.join("cgroup.max.descendants"), "3").unwrap();
+        return case.run("two_workers_leaving_common_cost_no_other_worker");
+    };
+    resize_with_two_starters(group, Resize::TwoExits);
+}
+
+enum Resize {
+    Ordinary,
+    OnExit,
+    TwoExits,
+}
+
+fn resize_with_two_starters(group: PathBuf, when: Resize) {
     let program = takes("whoever");
+    // With two exits, leave 96 MiB for workers so the excess lasts through both
+    // the renewal after the first exit and the inspection that follows it.
+    let reserve = if matches!(when, Resize::TwoExits) {
+        224
+    } else {
+        128
+    };
+    let options = ["--groups", &reserve.to_string()];
     let mut starters = [
-        Starter::with(&program, &["--groups", "128"]),
-        Starter::with(&program, &["--groups", "128"]),
+        Starter::with(&program, &options),
+        Starter::with(&program, &options),
     ];
     let mut workers = Vec::new();
     for (starter, mib) in starters.iter_mut().zip([60, 150]) {
@@ -1507,16 +1549,164 @@ fn the_largest_of_all_workers_ends_whoever_has_started_it() {
         hear(&mut worker);
         workers.push(worker);
     }
-    let is_common = group_of(workers[0].id) == group.join(WORKERS).join("common");
-    assert_eq!(is_common, read(group.join("cgroup.max.descendants")) == "3");
-    resize(&group, 320);
+    let common = group.join(WORKERS).join("common");
+    let is_common = read(group.join("cgroup.max.descendants")) == "3";
+    for worker in &workers {
+        assert_eq!(group_of(worker.id) == common, is_common);
+    }
+    if !matches!(when, Resize::Ordinary) {
+        assert!(is_common);
+        // Have the smaller worker's starter look as the larger one leaves cgroup.procs.
+        // Linux can still be returning its memory at that point.
+        let finishing = matches!(when, Resize::TwoExits).then(|| start_taker(&mut starters[0], 2));
+        let small = starters[0].process.id() as i32;
+        // SAFETY: the starter is our unreaped child.
+        assert_eq!(unsafe { libc::kill(small, libc::SIGSTOP) }, 0);
+        looks(&group, 3);
+        if let Some(finishing) = finishing {
+            // The stopped starter may still have a copy until it reads our acknowledgement.
+            finishing.pipes["stdin"]
+                .shutdown(std::net::Shutdown::Write)
+                .unwrap();
+            until(|| finishing.state() == Some('Z'));
+        }
+        resize(&group, 320);
+        while processes(&common).contains(&workers[1].id) {
+            thread::yield_now();
+        }
+        // SAFETY: the starter is still our unreaped child.
+        assert_eq!(unsafe { libc::kill(small, libc::SIGCONT) }, 0);
+        if matches!(when, Resize::TwoExits) {
+            assert_eq!(starters[0].line(), r#"{"ended":2,"code":0,"signal":null}"#);
+        }
+    } else {
+        resize(&group, 320);
+    }
     let line = starters[1].line();
     assert!(
         line.starts_with(r#"{"ended":1,"code":null,"signal":9,"memory":"#),
         "{line}"
     );
     looks(&group, 3);
-    assert!(is_alive(&workers[0]));
+    let events = read(group.join("memory.events"));
+    assert!(events.lines().any(|line| line == "oom_kill 0"), "{events}");
+    assert!(
+        is_alive(&workers[0]),
+        "large {line}, small {}",
+        starters[0].line()
+    );
+    assert_eq!(budget(&group), (320 - reserve) * MIB);
+    tell(&mut workers[0], 1, "own");
+    hear(&mut workers[0]);
+    let mut next = start_taker(&mut starters[1], 2);
+    tell(&mut next, 1, "own");
+    hear(&mut next);
+    fs::remove_file(program).unwrap();
+}
+
+/// A zombie accounts for the first discrepancy. While the starter waits, its largest
+/// worker exits normally and Linux is still returning that worker's memory.
+#[test]
+#[ignore = "needs in-groups.sh"]
+fn the_largest_leaves_common_while_its_starter_waits_for_memory() {
+    let name = "the_largest_leaves_common_while_its_starter_waits_for_memory";
+    let Some(group) = inside() else {
+        let case = Case::new("leaving-while-waiting", 500);
+        fs::write(case.group.join("cgroup.max.descendants"), "3").unwrap();
+        return case.run(name);
+    };
+    let program = takes("leaving-while-waiting");
+    let mut owner = Starter::with(&program, &["--groups", "224"]);
+    let mut other = Starter::with(&program, &["--groups", "224"]);
+    let (mut small, _) = start_and_hear(&mut owner, 1);
+    hear(&mut small);
+    tell(&mut small, 60, "own");
+    hear(&mut small);
+    let (mut observer, _) = start_and_hear(&mut other, 1);
+    hear(&mut observer);
+    let mut large = start_taker(&mut owner, 2);
+    tell(&mut large, 150, "own");
+    hear(&mut large);
+    let waiting = owner.start_without_answers(3);
+    let common = group.join(WORKERS).join("common");
+    for worker in [&small, &large, &waiting] {
+        assert_eq!(group_of(worker.id), common);
+    }
+    owner.order(KILL, 3);
+    until(|| waiting.state() == Some('Z'));
+    let signal = |starter: &Starter, which| {
+        // SAFETY: both starters are our own unreaped children.
+        assert_eq!(unsafe { libc::kill(starter.process.id() as i32, which) }, 0);
+    };
+    // Only the owner can copy the changed limits. Its reply to the order below
+    // comes after it has finished the inspection that copied them.
+    signal(&other, libc::SIGSTOP);
+    looks(&group, 2);
+    assert!(read(common.join("pids.current")).parse::<usize>().unwrap() > processes(&common).len());
+    resize(&group, 320);
+    looks(&group, 1);
+    owner.order(KILL, 99);
+    assert_eq!(owner.line(), r#"{"killed":99}"#);
+    signal(&owner, libc::SIGSTOP);
+    assert_eq!(
+        read(group.join(SERVICE).join("memory.max")),
+        (320 * MIB).to_string()
+    );
+    assert_eq!(budget(&group), 276 * MIB);
+    signal(&other, libc::SIGCONT);
+    looks(&group, 3);
+    assert!(is_alive(&large) && is_alive(&small));
+    tell(&mut large, 0, "exit");
+    while processes(&common).contains(&large.id) {
+        thread::yield_now();
+    }
+    signal(&owner, libc::SIGCONT);
+    assert_eq!(owner.line(), r#"{"ended":2,"code":0,"signal":null}"#);
+    looks(&group, 3);
+    assert_eq!(budget(&group), 96 * MIB);
+    assert!(
+        read(group.join("memory.events"))
+            .lines()
+            .any(|line| line == "oom_kill 0")
+    );
+    assert!(is_alive(&small), "{}", owner.line());
+    tell(&mut small, 1, "own");
+    hear(&mut small);
+    let mut next = start_taker(&mut other, 2);
+    tell(&mut next, 1, "own");
+    hear(&mut next);
+    fs::remove_file(program).unwrap();
+}
+
+/// A worker that has ended still counts in pids.current until the service acknowledges its pipes.
+/// The others must still give back what the service needs.
+#[test]
+#[ignore = "needs in-groups.sh"]
+fn a_worker_waiting_to_be_reaped_does_not_hold_up_a_smaller_budget() {
+    let name = "a_worker_waiting_to_be_reaped_does_not_hold_up_a_smaller_budget";
+    let Some(group) = inside() else {
+        let case = Case::new("unreaped", 500);
+        fs::write(case.group.join("cgroup.max.descendants"), "3").unwrap();
+        return case.run(name);
+    };
+    let program = takes("unreaped");
+    let mut starter = Starter::with(&program, &["--groups", "128"]);
+    let (mut large, _) = start_and_hear(&mut starter, 1);
+    hear(&mut large);
+    tell(&mut large, 150, "own");
+    hear(&mut large);
+    let waiting = starter.start_without_answers(2);
+    starter.order(KILL, 2);
+    until(|| waiting.state() == Some('Z'));
+    resize(&group, 260);
+    let line = starter.line();
+    assert!(
+        line.starts_with(r#"{"ended":1,"code":null,"signal":9,"memory":"#),
+        "{line}"
+    );
+    assert_eq!(waiting.state(), Some('Z'));
+    looks(&group, 2);
+    assert_eq!(budget(&group), 132 * MIB);
     fs::remove_file(program).unwrap();
 }
 
