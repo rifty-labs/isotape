@@ -219,6 +219,8 @@ fn bytes_in(about: &[u8], in_gvisor: impl FnOnce() -> bool) -> Option<u64> {
     sum(&["RssAnon", "VmSwap", "VmPTE"])
 }
 
+/// What the kernel says of a process, from its state on. Before that stands its name, which it gives itself and which may hold anything, also
+/// what looks like a line of the kernel's. So the last line about the state is the right one: behind it nothing is the choice of the process.
 fn status_in(folder: &Path) -> io::Result<Vec<u8>> {
     let status = File::open(folder.join("status"))?;
     let mut room = vec![0; 4096];
@@ -228,6 +230,10 @@ fn status_in(folder: &Path) -> io::Result<Vec<u8>> {
         let length = status.read_at(&mut room, 0)?;
         if length < room.len() {
             room.truncate(length);
+            const STATE: &[u8] = b"\nState:";
+            if let Some(end_of_name) = room.windows(STATE.len()).rposition(|text| text == STATE) {
+                room.drain(..=end_of_name);
+            }
             return Ok(room);
         }
         room.resize(room.len() * 2, 0);
@@ -836,6 +842,41 @@ mod tests {
         assert_eq!(looks("Z (zombie)", 23, KILL), Some(false));
         // The system only does not say how much memory it has. The threads count all the same.
         assert_eq!(looks("S (sleeping)", 23, NONE), Some(false));
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    /// A worker gives itself its name, and that stands before all others.
+    #[test]
+    fn no_name_of_a_process_is_taken_for_what_the_kernel_says() {
+        let folder = group("names", &[]);
+        let look = |name: &str| {
+            let status = format!(
+                "Name:\t{name}\nUmask:\t0022\nState:\tS (sleeping)\nFDSize:\t64\nVmRSS:\t 9 kB\nRssAnon:\t 5 kB\n\
+                VmPTE:\t 1 kB\nVmSwap:\t 2 kB\nThreads:\t300\nShdPnd:\t0000000000000000\n"
+            );
+            fs::write(folder.join("status"), &status).unwrap();
+            let held = held_in(&folder).unwrap();
+            // With the lines that count elsewhere too.
+            let short = status.replace("\nRssAnon:\t 5 kB", "");
+            fs::write(folder.join("status"), short).unwrap();
+            let all = bytes_in(&status_in(&folder).unwrap(), || true);
+            (held.bytes, held.threads, held.is_headless, all)
+        };
+        let right = (Some(8 << 10), 300, false, Some(11 << 10));
+        assert_eq!(look("isotape-worker"), right);
+        for name in [
+            "\nThreads:\t1",
+            "\nThreads:\tx",
+            "\nState:\tZ",
+            "\nState:\tZ\nThreads:\t1",
+            "\nState:\tS\nThreads:\t1\nVmRSS:\t0 kB\nRssAnon:\t0 kB",
+            "\nVmRSS:\t0 kB",
+            "\nRssAnon:\t0 kB",
+            "\nVmSwap:\tx",
+            "\nShdPnd:\t100",
+        ] {
+            assert_eq!(look(name), right, "{name:?}");
+        }
         fs::remove_dir_all(folder).unwrap();
     }
 
