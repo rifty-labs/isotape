@@ -1494,6 +1494,21 @@ fn the_largest_of_all_workers_ends_whoever_has_started_it() {
         fs::write(case.group.join("cgroup.max.descendants"), "3").unwrap();
         return case.run(name);
     };
+    resize_with_two_starters(group, false);
+}
+
+#[test]
+#[ignore = "needs in-groups.sh"]
+fn a_worker_leaving_the_common_group_costs_no_other_worker() {
+    let Some(group) = inside() else {
+        let case = Case::new("leaving-common", 500);
+        fs::write(case.group.join("cgroup.max.descendants"), "3").unwrap();
+        return case.run("a_worker_leaving_the_common_group_costs_no_other_worker");
+    };
+    resize_with_two_starters(group, true);
+}
+
+fn resize_with_two_starters(group: PathBuf, look_on_exit: bool) {
     let program = takes("whoever");
     let mut starters = [
         Starter::with(&program, &["--groups", "128"]),
@@ -1512,7 +1527,8 @@ fn the_largest_of_all_workers_ends_whoever_has_started_it() {
     for worker in &workers {
         assert_eq!(group_of(worker.id) == common, is_common);
     }
-    if is_common {
+    if look_on_exit {
+        assert!(is_common);
         // Have the smaller worker's starter look as the larger one leaves cgroup.procs.
         // Linux can still be returning its memory at that point.
         let small = starters[0].process.id() as i32;

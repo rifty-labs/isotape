@@ -558,7 +558,11 @@ the group of the service, such as a systemd unit or a container
   against its room to grow. The workers' group includes workers of other starters and those in `common`.
 - *Changing limits.* Limits fall for individual workers first and rise for all first. If the workers already
   have more than a reduced budget, the starter ends the worker whose group has most and reports `memory`.
-  In `common` it compares processes. It waits for memory to return before lowering the combined limit, so
+  In `common` it compares processes. Linux can drop a process from `cgroup.procs` before returning its
+  memory. If `pids.current` counts more threads than the starter can account for, the starter checks
+  again at its next look at workers. It can act then even if the counts still differ, because a process
+  waiting to be reaped can count long after it gave back its memory.
+  The starter waits for memory to return before lowering the combined limit, so
   Linux need not end another worker for that same excess. Each starter acts only on its own workers, checks
   the excess again before ending one, and limits new workers while waiting. A sudden reduction can fill the
   outer group before the next look. Before Linux 6.16 the kernel can reclaim memory during the write itself.
@@ -571,7 +575,9 @@ the group of the service, such as a systemd unit or a container
   one or two per worker. It writes one combined limit and each changed individual limit. For a worker with
   at most 8 MiB whose limit changes it checks whether the group is empty. It also copies the outer
   `memory.max` and `memory.high` into `isotape-service` when they change, for programs that look only there.
-  These files stay open. With no worker it checks every two seconds. The keeper still makes a group ahead
+  These files stay open. Only when choosing a worker in `common` over budget does the starter also
+  read `pids.current` once. It already reads each process's thread count from `/proc/<pid>/status`.
+  With no worker it checks every two seconds. The keeper still makes a group ahead
   and removes it after the worker ends. The waiting process costs one more group and some 100 KiB of its own.
 
 **Large pipes**, only on macOS. A pair of sockets there has room for 8 KiB each way, so an input of 32 MiB took more than 5000 writes,

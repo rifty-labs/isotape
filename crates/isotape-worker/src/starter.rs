@@ -192,6 +192,8 @@ struct Starter {
     first_to_end: Option<system::FirstToEnd>,
     /// A group for each worker, by which the kernel bounds it. None where the system lets this process make none.
     groups: Option<system::WorkerGroups>,
+    /// A process missing from the common group may still be giving back memory.
+    waiting_for_memory: bool,
     /// The next worker, which is in its group already.
     #[cfg(target_os = "linux")]
     seat: Option<seat::Seat>,
@@ -325,6 +327,7 @@ impl Starter {
             most_threads,
             first_to_end: None,
             groups: None,
+            waiting_for_memory: false,
             #[cfg(target_os = "linux")]
             seat: None,
             #[cfg(target_os = "linux")]
@@ -422,7 +425,7 @@ impl Starter {
 
     /// Beside the looks: with short runs there may never be one.
     fn renew_limits(&mut self) -> Result<(), String> {
-        if let Err(error) = self.bound_groups() {
+        if let Err(error) = self.bound_groups(false) {
             self.cannot_look(&error)?;
         }
         self.tell_of_limits()
@@ -609,20 +612,21 @@ impl Starter {
                 }
             }
         }
-        if let Err(error) = self.bound_groups() {
+        if let Err(error) = self.bound_groups(true) {
             failed.get_or_insert(error);
         }
         failed.map_or(Ok(()), Err)
     }
 
     /// Sets what the workers may have by what is left now, and ends one if they have some of what is kept for the service.
-    fn bound_groups(&mut self) -> io::Result<()> {
+    fn bound_groups(&mut self, looking_at_workers: bool) -> io::Result<()> {
         let Some(groups) = &mut self.groups else {
             return Ok(());
         };
         let bounded = groups.bound();
+        let waited = std::mem::take(&mut self.waiting_for_memory) && looking_at_workers;
         let ended = if groups.is_too_much() {
-            self.end_fullest()
+            self.end_fullest(waited)
         } else {
             Ok(())
         };
@@ -632,7 +636,7 @@ impl Starter {
     }
 
     /// One, and the next only when the memory of that one is back. If there are several starters, only the one that has it.
-    fn end_fullest(&mut self) -> io::Result<()> {
+    fn end_fullest(&mut self, waited: bool) -> io::Result<()> {
         let Some(groups) = &self.groups else {
             return Ok(());
         };
@@ -655,18 +659,28 @@ impl Starter {
         }
         let fullest = match groups.fullest()? {
             system::Fullest::Worker(number, bytes) => Some((number, bytes)),
-            system::Fullest::Common(processes) => {
+            system::Fullest::Common(processes, mut missing) => {
                 // Also those of other starters.
                 if processes.iter().any(|id| is_ending(None, *id)) {
                     return Ok(());
                 }
-                let bytes = |id: u32| system::held_by(id).ok()?.bytes;
-                let all = processes
-                    .into_iter()
-                    .filter_map(|id| Some((id, bytes(id)?)));
+                let all = processes.into_iter().filter_map(|id| {
+                    let held = system::held_by(id).ok()?;
+                    let bytes = held.bytes?;
+                    missing = missing.saturating_sub(held.threads);
+                    Some((id, bytes))
+                });
                 let most = all.max_by_key(|(_, bytes)| *bytes);
                 most.and_then(|(id, bytes)| {
                     let number = self.workers.iter().find(|(_, one)| one.id == id)?.0;
+                    // Linux can remove the largest worker from cgroup.procs before its memory
+                    // is back. Its threads still count in pids.current. Wait for the next look
+                    // at workers, not just a start or end. A zombie awaiting a pipe acknowledgement
+                    // can count indefinitely, so a persistent difference must not stop that look.
+                    if missing > 0 && !waited {
+                        self.waiting_for_memory = true;
+                        return None;
+                    }
                     Some((*number, bytes))
                 })
             }
