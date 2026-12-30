@@ -948,7 +948,8 @@ and again, whether something has come, and sleeps only then. A function that has
 - **A timer that is due within the 50 µs** makes the program wait as before, and counts for nothing.
 - The number belongs to the process, not to the run: many runs have only a few calls each.
 - That time counts toward `cpuMs`: the program's thread is at work.
-- **Not on macOS**: on virtual Macs of GitHub one call after another took 12 to 25 % longer with it.
+- **With one processor** for the service and its workers there is nothing to gain: calls took as long as before, or up to 8 % longer.
+- **Not on macOS**: on virtual Macs of GitHub one call after another took 12 to 34 % longer with it.
 
 ## Which threads give way
 

@@ -825,8 +825,8 @@ Whole numbers:
   up to 16 KiB counts too. Of a longer one only the beginning can, up to as much; another thread copies the rest.
   On Linux it also looks for an answer for up to 50 µs before it sleeps, and does so less and less often if your
   functions take longer. That makes calls faster, and it counts too.
-  Measured with small arguments, on small virtual machines: one call after another took 16 to 27 µs of `cpuMs` each on
-  Linux, up to 49 µs with only two processors, and 11 to 21 µs on macOS. If your function takes longer than about
+  Measured with small arguments, on small virtual machines: one call after another took 16 to 32 µs of `cpuMs` each on
+  Linux, up to 50 µs with only two processors, and 11 to 21 µs on macOS. If your function takes longer than about
   0.25 ms, it was 16 to 50 µs on Linux, and 39 to 96 µs on macOS. So 10,000 calls one after another take 0.1 to 1 second
   of `cpuMs`.
 - `input` that does not fit into the memory limits rejects `ISOTAPE_INPUT_TOO_LARGE`. A `heapMiB` or `buffersMiB` too
