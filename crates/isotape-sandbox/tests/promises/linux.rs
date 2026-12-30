@@ -1241,6 +1241,11 @@ const NETTED: c_int = libc::ECANCELED;
 fn arguments(_: &[String]) {
     // SAFETY: neither has a requirement.
     let (own, parent) = unsafe { (libc::getpid() as u64, libc::getppid() as u64) };
+    // The net, below the filter: it answers every `setpriority` with an error, whatever the arguments. Of two filters
+    // the kernel takes the stronger answer, and the filter's signal is stronger than an error: what the filter refuses
+    // still ends in SIGSYS, what it lets through by mistake ends here and fails the test. Before the lock, which forbids
+    // adding a filter.
+    forbid(libc::SYS_setpriority, NETTED);
     let _open = lock(&[]);
     go_on_after_refusals();
     // Some calls below are aimed at other processes. Before them: a `setpriority` the filter lets through, on this
@@ -1264,8 +1269,8 @@ fn arguments(_: &[String]) {
         // New processes, the way `fork` and `vfork` make them.
         (libc::SYS_clone, [17, 0, 0, 0, 0, 0]),
         (libc::SYS_clone, [0x4111, 0, 0, 0, 0, 0]),
-        // The priority of another process, a group, a user. To 0, which nearly all have: the last one is about every
-        // process of this user, and what goes up here cannot be taken down again.
+        // The priority of another process, a group, a user. The last one is about every process of this user, and what
+        // goes up here cannot be taken down again: the net above keeps all three from the kernel.
         (libc::SYS_setpriority, [0, parent, 0, 0, 0, 0]),
         (libc::SYS_setpriority, [1, 0, 0, 0, 0, 0]),
         (libc::SYS_setpriority, [2, 0, 0, 0, 0, 0]),
