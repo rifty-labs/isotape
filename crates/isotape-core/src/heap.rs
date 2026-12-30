@@ -4517,6 +4517,39 @@ pub(crate) mod tests {
         drop(ends_later);
     }
 
+    /// The same when the last program that goes on says its end while the run already waits beside it with its bound, and
+    /// the isolate of another that ended after the run came is still there. The race goes one way only: if the run looks
+    /// again before the end is said, it is sent away in time, and this passes without the bound being kept.
+    #[test]
+    fn a_run_keeps_its_bound_when_the_last_one_ends_while_it_waits() {
+        if !is_alone("heap::tests::a_run_keeps_its_bound_when_the_last_one_ends_while_it_waits") {
+            return;
+        }
+        static LOOKS: AtomicUsize = AtomicUsize::new(0);
+        let (last, goes_on) = running(1024 * MIB);
+        let (other, ends_later) = running(512 * MIB);
+        let left = SHARED_HEAP_BYTES - goes_on.addresses - ends_later.addresses;
+        assert!(goes_on.hold(goes_on.addresses + PIECE));
+        let run = accepted(left);
+        other.release();
+        thread::scope(|threads| {
+            let looks = || {
+                LOOKS.fetch_add(1, Ordering::Relaxed);
+                false
+            };
+            let waits = threads.spawn(move || run.take(&Arc::default(), looks, || ()).map(drop));
+            // The second look is under the lock, after what it could give back: from there on it has its bound and sleeps.
+            while LOOKS.load(Ordering::Relaxed) < 2 {
+                thread::yield_now();
+            }
+            // So this comes once it sleeps.
+            last.release();
+            assert_eq!(waits.join().unwrap(), Err(Refused::NoRoom));
+        });
+        assert_eq!(counts::counts().waits_in_vain, 1);
+        drop((goes_on, ends_later));
+    }
+
     /// Else a run would be sent away for what a program took after it had come.
     #[test]
     fn what_a_run_waits_for_goes_to_no_program() {
