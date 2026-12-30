@@ -4490,6 +4490,33 @@ pub(crate) mod tests {
         assert_eq!(counts::counts().waits_in_vain, 1);
     }
 
+    /// The same when no other program goes on: the last one says its end after the run has come, and keeps more than its
+    /// share until its isolate is gone. docs/neighbours.md promises a quarter of a second at most then. A wait without that
+    /// bound never ends here, for the isolate stays until the run has an answer.
+    #[test]
+    fn a_run_waits_for_a_moment_only_for_the_last_one_that_ended_after_it_came() {
+        if !is_alone(
+            "heap::tests::a_run_waits_for_a_moment_only_for_the_last_one_that_ended_after_it_came",
+        ) {
+            return;
+        }
+        let (last, ends_later) = running(1024 * MIB);
+        let left = SHARED_HEAP_BYTES - ends_later.addresses;
+        assert!(ends_later.hold(ends_later.addresses + PIECE));
+        let run = accepted(left);
+        last.release();
+        {
+            let heap = lock();
+            // Nothing goes on, and nothing had ended before the run came.
+            assert!(!heap.has_running());
+            assert!(!heap.has_ended(|turn| turn <= run.turn));
+            assert!(heap.taken + run.addresses > SHARED_HEAP_BYTES);
+        }
+        assert_eq!(begins(&run), Err(Refused::NoRoom));
+        assert_eq!(counts::counts().waits_in_vain, 1);
+        drop(ends_later);
+    }
+
     /// Else a run would be sent away for what a program took after it had come.
     #[test]
     fn what_a_run_waits_for_goes_to_no_program() {
