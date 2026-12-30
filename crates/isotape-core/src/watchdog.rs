@@ -176,14 +176,7 @@ fn watch() {
         // Both without the lock, for which starts, ends and cancels wait: this looks at a large table, and the next one asks
         // the system.
         left.look();
-        let has_runs = !lock().runs.is_empty();
-        let looked = has_runs.then(|| process::look(Instant::now())).flatten();
-        let (found, runs) = {
-            let mut watched = lock();
-            let found = look_at_all(&mut watched, looked, &left);
-            let is_too_much = garbage::is_too_much(&watched.runs);
-            (found, is_too_much.then(|| watched.runs.clone()))
-        };
+        let (found, runs) = ask_and_look(&left, Instant::now());
         let Found {
             stuck,
             overdue,
@@ -278,6 +271,32 @@ struct Found {
     next: Option<Instant>,
 }
 
+/// Asks how much memory the process has, and looks at all runs. Returns them too if they hold too much garbage.
+fn ask_and_look(left: &LeftBy, now: Instant) -> (Found, Option<Runs>) {
+    // It is let go of without our lock: its outlet can go with it.
+    let seen = lock().runs.first().cloned();
+    let mut looked = seen.as_ref().and_then(|_| process::look(now));
+    let mut watched = lock();
+    // All that were there can have ended while we asked. What was found counts all the same, else programs that are short enough
+    // are never seen. The one that was there says it: that can come after its end.
+    let mut worn_out = None;
+    if watched.runs.is_empty()
+        && let (Some(seen), Some(looked)) = (&seen, looked.take())
+    {
+        worn_out = process::act(looked, &[&seen.control.memory], watched.began, now).1;
+    }
+    let mut found = look_at_all(&mut watched, looked, left);
+    if worn_out.is_some() {
+        // Whoever comes now was not there: it does not have to stop for this look.
+        found.worn_out = Some(WornOut { all_go: false });
+        found.speaks = seen.clone();
+    }
+    let is_too_much = garbage::is_too_much(&watched.runs);
+    let runs = is_too_much.then(|| watched.runs.clone());
+    drop(watched);
+    (found, runs)
+}
+
 /// Stops the runs that have to. `looked`: what was found about the memory of the whole process.
 fn look_at_all(watched: &mut Watched, looked: Option<Looked>, left: &LeftBy) -> Found {
     let now = Instant::now();
@@ -368,6 +387,38 @@ mod tests {
         run.control.memory.javascript.fill_for_tests();
         assert_eq!(looks_soon(), (true, true));
         assert_eq!(looks_soon(), (true, false));
+    }
+
+    /// The shortest programs are over before the system has answered. What it says counts all the same, before a break and after it,
+    /// and the program that was there says what follows.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn a_look_counts_if_the_program_ends_while_the_system_is_asked() {
+        if !is_alone("watchdog::tests::a_look_counts_if_the_program_ends_while_the_system_is_asked")
+        {
+            return;
+        }
+        process::bound_process(|| {
+            let run = lock().runs[0].clone();
+            forget(&run);
+            Ok(1 << 50)
+        });
+        let start = Instant::now();
+        let ends_while_we_ask = |began| {
+            let (run, _hears) = running(1);
+            add(&run, began);
+            let (found, _) = ask_and_look(&LeftBy::default(), began);
+            assert!(lock().runs.is_empty());
+            let speaks = found
+                .speaks
+                .is_some_and(|speaks| Arc::ptr_eq(&speaks, &run));
+            (found.worn_out, speaks)
+        };
+        assert_eq!(ends_while_we_ask(start), (None, false));
+        // Nobody has to stop for it: whoever comes now was not there.
+        let after_a_break = start + Duration::from_secs(1);
+        let worn_out = Some(WornOut { all_go: false });
+        assert_eq!(ends_while_we_ask(after_a_break), (worn_out, true));
     }
 
     /// That the thread wakes at that time shows in `tests/garbage.rs`: else a program there waits for ever.

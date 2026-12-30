@@ -95,10 +95,11 @@ fn with_one_look() -> Vec<Said> {
         thread::yield_now();
     }
     run.answer(call, Answer::Failed);
-    // So the isolate is gone, and the outlet with it.
-    drop(run);
-    let said: Vec<Said> = hears.iter().collect();
-    assert!(said.ends_with(&[DONE]), "{said:?}");
+    // Not until the outlet is gone: the look that waits keeps it.
+    let mut said = Vec::new();
+    while !said.ends_with(&[DONE]) {
+        said.push(hears.recv().unwrap());
+    }
     said
 }
 

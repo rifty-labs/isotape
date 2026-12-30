@@ -972,8 +972,9 @@ programs end with `'process-memory'`.
   that has its process to itself, like all runs of a tenant in the default placement, never ends for this because of
   another tenant. Use the default placement where that matters. It can still be `'lost'` by [the memory of the
   machine](neighbours.md#by-the-memory-of-the-machine) or [by threads](neighbours.md#by-threads).
-- **If the process was past its bound before a break without programs and is again after it,** nobody has to stop for
-  that, but it [takes no more runs](memory.md#how-far-can-a-process-be-above-it), in either placement.
+- **After a break without programs of some 0.3 seconds or longer** nobody has to stop for what was found before it. If the
+  last look before the break and the first one after it both find too much, the process [takes no more
+  runs](memory.md#how-far-can-a-process-be-above-it), in either placement.
 - **An honest program can end for this too,** if its neighbours leave very many tiny buffers behind, or much in V8:
   [what we measured](memory.md#can-an-honest-program-end-for-what-others-left). What helps: `'process-per-tenant'`,
   where a tenant can bring that only upon itself, fewer runs in a process (`maxRuns` or `maxRunsPerTenant`), or in the

@@ -958,8 +958,9 @@ know.
   that has its process to itself, like all runs of a tenant in the default placement, never ends for this because of
   another tenant. Use the default placement where that matters. It can still be `'lost'` by [the memory of the
   machine](neighbours.md#by-the-memory-of-the-machine) or [by threads](neighbours.md#by-threads).
-- **If the process was past its bound before a break without programs and is again after it,** nobody has to stop for
-  that, but it [takes no more runs](#how-far-can-a-process-be-above-it), in either placement.
+- **After a break without programs of some 0.3 seconds or longer** nobody has to stop for what was found before it. If the
+  last look before the break and the first one after it both find too much, the process [takes no more
+  runs](#how-far-can-a-process-be-above-it), in either placement.
 
 ### How long does it wait for programs that are ending?
 
@@ -1008,25 +1009,20 @@ not know whose they are.
 
 **One case has no such bound: a process that has no program at all again and again.** isotape does not look at the
 memory of a process while no program runs there. If that time is short, it counts as what the next look finds. After
-some 0.3 seconds or longer, the next program does not pay for what isotape found before: nobody has to stop for the
-first look after the break.
+some 0.3 seconds or longer, no program has to stop for what isotape found before, because the next one is not to pay for
+others.
 
-But if the last look before such a break and the first one after it both find the process past its bound, it takes no
-more runs, in either placement. Those it has go on by [the usual rule](#how-does-isotape-hold-the-bound-of-a-process),
-and the next run goes to another process. So programs that each end before a second look, and come one at a time with
-such breaks between them, do not keep a process above its bound. If what was too much has gone by the first look after
-the break, the process goes on taking runs.
+So a tenant can start programs that each end within a few hundredths of a second, before a second look, and start the
+next one only after such a longer break. Then nobody has to stop, and the process can stay past its bound because of what
+ended programs have left in it, for as long as the tenant likes. The tenant can do so again with new programs, in its own
+process.
 
-**What stays open: several short programs at once.** The bound grows with each run, and a look holds the memory against
-the bound for the runs that are there at that moment. What ended programs have left can be too much for one run and
-within the bound for four. So a tenant can start four short programs together after each break, or after every second
-one. Then no two such looks in a row find the process past its bound, nobody has to stop, and the process is not
-replaced for its memory as a whole. With shorter breaks it is the same, if the looks come while several are there. The
-tenant can do so for as long as it likes, in its own process or in one of all tenants. How much ended programs can leave
-like that we do not know.
-
-While no program is there nobody looks at all. So what is left can also stay until the next program comes, or until the
-process has been idle for [`idleProcessMs`](api.md#processes-and-keepready) and is ended.
+isotape does something against that, but it is no bound: if the last look before such a break and the first one after it
+both find the process past its bound, the process takes no more runs, in either placement. Those it has go on by [the
+usual rule](#how-does-isotape-hold-the-bound-of-a-process), and the next run goes to another process. But each look holds
+the memory against the bound for the runs that are there at that moment, and not every run is looked at. So the process
+can go on taking runs all the same, for example if some runs have larger `limits` than others, if several programs start
+at once, or if a run ends before its code begins because its `input` does not fit.
 
 ### Can an honest program end for what others left?
 
