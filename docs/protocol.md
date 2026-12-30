@@ -937,15 +937,15 @@ Reading its answers counts toward the program's [`cpuMs`](api.md#limits).
 ### Before it sleeps
 
 To wake a thread that sleeps takes a good part of a small host call. So on Linux a program that has the turn first looks for 50 µs, again
-and again, whether something has come, and sleeps only then. A function that has its result at once answers within that.
+and again, whether something has come, and sleeps only then. A function that has its result at once mostly answers within that.
 
 - **It looks with a `poll` that does not wait**, for the pipe and the bell alike, so a stop or a `cancel` is seen no later than in
-  its sleep. Between two looks it lets other threads have the processor (`sched_yield`): with few processors that is the
+  its sleep. Between two looks it offers the processor to other threads (`sched_yield`): with few processors that may be the
   service, which is to answer.
 - **If nothing came within the 50 µs, it was in vain,** also if the answer is there right after: then others needed the
   processor. The next 16 waits begin with sleep, and twice as many each time that it was in vain again, up to 1024. An answer in
   time halves that number. So a slow function, or a machine with more to do than processors, costs a look now and then.
-- **A timer that is due within the 50 µs** makes the program wait as before, and counts for nothing.
+- **A timer that is due within the 50 µs** makes the program wait as before, and counts for nothing. Nor does the bell alone.
 - The number belongs to the process, not to the run: many runs have only a few calls each.
 - That time counts toward `cpuMs`: the program's thread is at work.
 - **With one processor** for the service and its workers there is nothing to gain: calls took as long as before, or up to 8 % longer.

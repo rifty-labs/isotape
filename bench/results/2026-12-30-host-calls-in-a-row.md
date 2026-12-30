@@ -1,7 +1,8 @@
 # Host calls one after another, before and after a look before sleep
 
 On Linux a program looks for up to 50 µs for its answer before it sleeps: "Before it sleeps" in
-[docs/protocol.md](../../docs/protocol.md#before-it-sleeps). This is #525: `main` at `321c779a7` against `edd799778`.
+[docs/protocol.md](../../docs/protocol.md#before-it-sleeps). This is #525: `main` at `321c779a7` against `edd799778`. What came after that
+asks the clock once more for each look, and was as fast beside it on another machine.
 
 **A hint, not a valid measurement of the harness**: GitHub's shared runners, `ubuntu-24.04` with 4 processors, Node 24.14.1.
 One service had a worker of each side, and they took turns: 40 rounds, or 150 where it says so. µs per call from Node, the
@@ -34,7 +35,10 @@ With fewer processors for the service and all its workers (`taskset`):
 | one processor, 12 tenants at once | -1, +1 % (24, 16) | -1, 0, 0, 0 % (24, 27, 20, 19) |
 
 - **`cpuMs` of a call**, of 2000 one after another: 19 to 21 µs became 25 to 26 on the 7763, 12 to 14 became 19 to 21 on the 9V74.
-  With two processors 31 to 34 became 49 to 50, and 18 became 26 to 27.
+  With two processors 31 to 34 became 49 to 50, and 18 became 26 to 27. With an `async` function 22 and 23 became 25 and 32 on the
+  7763, 12 to 14 became 19 to 20 on the 9V74. With one that takes 1 ms 47 to 48 became 47 to 50, and 33 to 35 became 35 to 36.
+- **What was run**: `for (let i = 0; i < n; i++) sum += await host.next(i)`, where `next` gives back what it gets. The script is not in
+  the repository.
 - **`'shared-process'` and macOS** do not look, and are as before: within the spread on all twelve machines, six of them M1.
 - **Why not on macOS**: in an earlier series on the same day four M1 runners looked too. 2000 calls one after another took 34, 25,
   17 and 12 % longer.
