@@ -1914,6 +1914,83 @@ pub(crate) mod tests {
         assert_eq!((takes(), WAITS.get()), (Some(slot), 1));
     }
 
+    /// What happens at each look of this thread whether it has its turn, with the number of that look, from 1 on.
+    fn at_every_look_counted(happens: impl Fn(usize) + 'static) {
+        fn next(looks: usize, happens: std::rc::Rc<dyn Fn(usize)>) {
+            ONCE_IT_TAKES_ITS_TURN.set(Some(Box::new(move || {
+                happens(looks);
+                next(looks + 1, happens);
+            })));
+        }
+        next(1, std::rc::Rc::new(happens));
+    }
+
+    /// There is enough room all the time, one program is about to go, and another one has the turn and keeps it. The docs say that the
+    /// waiter waits for that one within its half second also if there is enough. It waits all of it, and goes on without the turn.
+    #[test]
+    fn whoever_has_room_waits_for_the_turn_of_another_as_long_as_it_has_time() {
+        if !is_alone(
+            "code::tests::whoever_has_room_waits_for_the_turn_of_another_as_long_as_it_has_time",
+        ) {
+            return;
+        }
+        reserved(START, RANGE_BYTES);
+        let leaving = with_code(3, 1, 0, MARK / MIB);
+        // It takes its turn while nobody is about to go, and keeps it.
+        assert!(wait_for_room(1, &Cell::new(LONGEST_WAIT)));
+        it_has_just_begun();
+        goes_soon(&leaving);
+        let left = Cell::new(LONGEST_WAIT);
+        assert!(!wait_for_room(2, &left));
+        assert!(open() > ENOUGH_FOR_ALL && open() <= MARK);
+        assert_eq!(
+            (left.get(), takes(), WAITS.get()),
+            (Duration::ZERO, Some(1), 1)
+        );
+    }
+
+    /// The docs say that the [`PATIENCE`] for those that are about to go begins when the waiter has its turn and there is room, not before:
+    /// the time it waited for the turn of another does not count. Another one keeps the turn for longer than that, then has its piece.
+    /// There is a millisecond at least between two looks, except that the first two come at once.
+    #[test]
+    fn whoever_has_room_lets_it_pass_from_its_own_turn_on_and_not_longer_than_its_patience() {
+        if !is_alone(
+            "code::tests::whoever_has_room_lets_it_pass_from_its_own_turn_on_and_not_longer_than_its_patience",
+        ) {
+            return;
+        }
+        const PATIENCE_IN_LOOKS: usize = PATIENCE.as_millis() as usize + 1;
+        // Later than the PATIENCE after the first look.
+        const OWN_TURN: usize = PATIENCE_IN_LOOKS + 10;
+        reserved(START, RANGE_BYTES);
+        let leaving = with_code(3, 1, 0, MARK / MIB);
+        assert!(wait_for_room(1, &Cell::new(LONGEST_WAIT)));
+        it_has_just_begun();
+        goes_soon(&leaving);
+        let looks = std::rc::Rc::new(Cell::new(0));
+        at_every_look_counted({
+            let looks = looks.clone();
+            move |look| {
+                looks.set(look);
+                if look == OWN_TURN {
+                    has_taken(1);
+                }
+            }
+        });
+        // However long the test takes.
+        let left = Cell::new(Duration::from_secs(10_000));
+        assert!(wait_for_room(2, &left));
+        ONCE_IT_TAKES_ITS_TURN.take();
+        assert!(open() > ENOUGH_FOR_ALL && open() <= MARK);
+        let looks = looks.get();
+        // It let the room pass at the look at which it had its turn first, and went on within the PATIENCE after that.
+        assert!(
+            looks > OWN_TURN && looks <= OWN_TURN + PATIENCE_IN_LOOKS,
+            "it had its turn first at look {OWN_TURN} and went on at look {looks}"
+        );
+        assert_eq!((takes(), WAITS.get()), (Some(2), 1));
+    }
+
     /// It was told to stop for the others, and has not come to its end yet. It has no more time for that than when it goes.
     #[test]
     fn whoever_was_told_to_stop_for_the_others_is_about_to_go() {
