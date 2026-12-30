@@ -225,9 +225,9 @@ them](memory.md#what-are-the-small-blocks-that-threads-keep)
 
 **This sum is also [the bound](#a-whole-process-has-a-bound) of the process,** for the runs that it has at that moment.
 The process can pass it for a moment, and a hostile tenant can keep it above for [some
-seconds](memory.md#how-far-can-a-process-be-above-it), by some 512 MiB, in `'shared-process'` by 256. While the process
-has [no program](memory.md#how-far-can-a-process-be-above-it), nobody looks, and for what ended programs leave in it we
-know no bound.
+seconds](memory.md#how-far-can-a-process-be-above-it), by some 512 MiB, in `'shared-process'` by 256. In [one
+case](memory.md#how-far-can-a-process-be-above-it) a tenant can keep it above for as long as it likes, and we know no
+bound for how much.
 
 To this add what you give the process: the source texts and prepared states it keeps, with their compiled forms, its
 shared bytes, in full for each run that gets them, and the environment that it keeps loaded for the next run. The bound
@@ -972,18 +972,20 @@ programs end with `'process-memory'`.
   that has its process to itself, like all runs of a tenant in the default placement, never ends for this because of
   another tenant. Use the default placement where that matters. It can still be `'lost'` by [the memory of the
   machine](neighbours.md#by-the-memory-of-the-machine) or [by threads](neighbours.md#by-threads).
+- **If the process was past its bound before a break without programs and is again after it,** nobody has to stop for
+  that, but it [takes no more runs](memory.md#how-far-can-a-process-be-above-it), in either placement.
 - **An honest program can end for this too,** if its neighbours leave very many tiny buffers behind, or much in V8:
   [what we measured](memory.md#can-an-honest-program-end-for-what-others-left). What helps: `'process-per-tenant'`,
   where a tenant can bring that only upon itself, fewer runs in a process (`maxRuns` or `maxRunsPerTenant`), or in the
   program one large buffer that it cuts into parts.
-- It is held a moment late, not while the process has [no program](memory.md#how-far-can-a-process-be-above-it), and
-  not for code that [has broken out of V8](../README.md#when-v8-has-a-hole).
+- It is held a moment late, and not at all in [one case](memory.md#how-far-can-a-process-be-above-it) and for code that
+  [has broken out of V8](../README.md#when-v8-has-a-hole).
 
 ### A limit around your service
 
 **If you run hostile code, put one limit around your service and its worker processes all the same.** The bound is for
-each process, holds a moment late, not while the process has [no program](memory.md#how-far-can-a-process-be-above-it),
-and not for code that [has broken out of V8](../README.md#when-v8-has-a-hole). Leave enough for the rest of the machine. The limit
+each process, holds a moment late, and not at all in [one case](memory.md#how-far-can-a-process-be-above-it) and for
+code that [has broken out of V8](../README.md#when-v8-has-a-hole). Leave enough for the rest of the machine. The limit
 has to cover swap too, or they can fill that.
 
 - **Docker:** `--memory 6g --memory-swap 6g` gives a container 6 GiB and no swap.
@@ -1733,8 +1735,8 @@ process](memory.md#why-did-a-run-end-with-lost) too, in either placement.
 - **All processes together can take more than the machine has.** Neither [`maxProcesses`](#memory-to-plan-for) nor the
   bound of one process prevents it: put [a limit around your service](#a-limit-around-your-service). Whose runs are lost
   then [may not be fair](#when-memory-runs-out), and your service can end too.
-- **A process can be above its bound** for some seconds, and while it has [no
-  program](memory.md#how-far-can-a-process-be-above-it) by an amount for which we know no bound. Of working memory all programs of a
+- **A process can be above its bound** for some seconds, and in [one case](memory.md#how-far-can-a-process-be-above-it)
+  for as long as a hostile tenant likes, by an amount for which we know no bound. Of working memory all programs of a
   process together can hold [more than 3 GiB](memory.md#past-3-gib-of-working-memory). One program can pass its own
   `heapMiB` or working memory by [no fixed figure](#memory-of-a-program).
 - **A program that does not stop** keeps a processor and all its memory for [up to 15
@@ -1964,8 +1966,8 @@ bytes](#shared-bytes) and the [prepared environment](#prepared-environment). Cal
 programs.
 
 The sum does not hold for what a program takes in [less than half a second](memory.md#how-far-can-a-process-be-above-it):
-in our test on Linux one process came to 2.8 GiB like that, where the sum has 2.55 for it. So leave some room above it. Nor does it hold while a
-process has [no program](memory.md#how-far-can-a-process-be-above-it), for what ended programs leave there, and for code that [has broken out of
+in our test on Linux one process came to 2.8 GiB like that, where the sum has 2.55 for it. So leave some room above it. Nor does it hold in
+[one case](memory.md#how-far-can-a-process-be-above-it), for which we know no bound, and for code that [has broken out of
 V8](../README.md#when-v8-has-a-hole).
 
 **What we saw is less, and that is a test and no promise.** With the options above, but 4 for `maxRuns` and

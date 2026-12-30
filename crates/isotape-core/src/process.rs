@@ -502,7 +502,8 @@ impl Bound {
             .zip(self.began)
             .is_some_and(|(next, began)| began >= next + self.a_break);
         // If it is past its bound before the break and after it, what is too much is no program's that runs now: ended ones have
-        // left it. Else a tenant could keep the process so for as long as it likes, with short programs and breaks between them.
+        // left it. Else a tenant could keep the process so for as long as it likes, with short programs one at a time and breaks between
+        // them. What stays open: docs/memory.md, "How far can a process be above it?".
         let is_left_past = is_new && self.was_past;
         if is_new {
             self.was = Where::Far;

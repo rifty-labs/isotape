@@ -225,6 +225,7 @@ the table than all others together, or in the second case has wasted more, see [
 The worker also sends `worn-out` for the memory of the whole process, see [its bound](api.md#a-whole-process-has-a-bound): with `--shared-process` when it is near its bound,
 and in any case just before it stops all its runs because it is past it. With `--shared-process` these then end at limit `5`. The service gives each run of
 a tenant that ever had one there a process of its own for a while, see [there](neighbours.md#by-the-memory-of-the-process).
+In either placement it comes too if the process was past its bound before a break without programs and is again after it. Then no run has to stop for that.
 When half of [the addresses for buffers](neighbours.md#by-the-addresses-for-buffers) are taken, `worn-out` comes without a tenant in every
 placement, once. If the worker then has to stop all runs, they end at limit `4`, or `5` with `--shared-process`.
 
