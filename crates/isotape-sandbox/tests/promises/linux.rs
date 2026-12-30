@@ -1235,11 +1235,23 @@ fn exactly(
     }
 }
 
+/// What the test's own net answers to `setpriority`; see [`arguments`].
+const NETTED: c_int = libc::ECANCELED;
+
 fn arguments(_: &[String]) {
     // SAFETY: neither has a requirement.
     let (own, parent) = unsafe { (libc::getpid() as u64, libc::getppid() as u64) };
     let _open = lock(&[]);
     go_on_after_refusals();
+    // Some calls below are aimed at other processes. Before them: a `setpriority` the filter lets through, on this
+    // thread alone, gets the answer of the test's own net and never reaches the kernel. The kernel never gives this
+    // error for `setpriority`, so nothing else can give it, and without the net the test ends here.
+    let netted = call(libc::SYS_setpriority, [0, 0, 1, 0, 0, 0]);
+    assert_eq!(
+        netted.map_err(|error| error.raw_os_error()),
+        Err(Some(NETTED)),
+        "setpriority is not stopped before the kernel"
+    );
     const HIGH: u64 = 1 << 32;
     // Bad addresses and descriptors make sure that what goes through does nothing.
     let none = u64::MAX;
