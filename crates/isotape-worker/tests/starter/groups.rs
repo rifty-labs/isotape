@@ -1226,6 +1226,61 @@ fn a_smaller_budget_ends_no_more_than_one_worker_if_one_suffices() {
     fs::remove_file(program).unwrap();
 }
 
+/// docs/memory.md, "Allow time for a resize": the largest worker ends first, also when it has a group of its own and the others
+/// share the common one. Together those two have more than it, but ending it alone gives back enough.
+#[test]
+#[ignore = "needs in-groups.sh"]
+fn a_smaller_budget_ends_the_largest_worker_also_beside_the_common_group() {
+    let name = "a_smaller_budget_ends_the_largest_worker_also_beside_the_common_group";
+    let Some(group) = inside() else {
+        let case = Case::new("beside-common", 700);
+        // The two that always are, the common one, and one for a worker.
+        fs::write(case.group.join("cgroup.max.descendants"), "4").unwrap();
+        return case.run(name);
+    };
+    let program = takes("beside-common");
+    // The reserve covers the service and what each worker has before it takes anything, so the outer group stays below its limit.
+    let reserve = 224;
+    let mut starter = Starter::with(&program, &["--groups", &reserve.to_string()]);
+    let mut workers = Vec::new();
+    for (number, mib) in (1..).zip([150, 100, 90]) {
+        let (mut worker, _) = start_and_hear(&mut starter, number);
+        hear(&mut worker);
+        tell(&mut worker, mib, "own");
+        hear(&mut worker);
+        workers.push(worker);
+    }
+    let common = group.join(WORKERS).join("common");
+    let own = group_of(workers[0].id);
+    assert!(own != common && own.parent() == Some(group.join(WORKERS).as_path()));
+    for worker in &workers[1..] {
+        assert_eq!(group_of(worker.id), common);
+    }
+    // 340 MiB and what each has before it takes anything, in a budget of 225. Without the largest, 190 and that are left.
+    let budget_mib = 225;
+    resize(&group, reserve + budget_mib);
+    let line = starter.line();
+    looks(&group, 3);
+    let alive: Vec<bool> = workers.iter().map(is_alive).collect();
+    assert!(
+        line.starts_with(r#"{"ended":1,"code":null,"signal":9,"memory":"#)
+            && alive == [false, true, true],
+        "first: {line}, alive: {alive:?}"
+    );
+    let events = read(group.join("memory.events"));
+    assert!(events.lines().any(|line| line == "oom_kill 0"), "{events}");
+    assert_eq!(budget(&group), budget_mib * MIB);
+    for worker in &mut workers[1..] {
+        tell(worker, 1, "own");
+        hear(worker);
+    }
+    let (mut next, _) = start_and_hear(&mut starter, 4);
+    hear(&mut next);
+    tell(&mut next, 1, "own");
+    hear(&mut next);
+    fs::remove_file(program).unwrap();
+}
+
 /// Then there is no worker that could end for it, and the next one must not take what is left.
 #[test]
 #[ignore = "needs in-groups.sh"]
