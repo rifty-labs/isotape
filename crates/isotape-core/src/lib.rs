@@ -173,10 +173,10 @@ pub use outcome::GuestError;
 pub use pages::{javascript_code, javascript_code_reserved};
 pub use priority::programs_give_way;
 #[doc(hidden)]
-pub use process::bound_process_at;
-#[doc(hidden)]
 pub use process::places;
 pub use process::{Part, bound_process};
+#[doc(hidden)]
+pub use process::{bound_process_at, breaks_after};
 pub use program::{Answer, Answered, Input, Program};
 #[doc(hidden)]
 pub use run::has_its_threads;

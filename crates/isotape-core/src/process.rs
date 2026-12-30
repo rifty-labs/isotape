@@ -123,6 +123,8 @@ struct Bound {
     began: Option<Instant>,
     /// It was said that the process takes no more runs.
     is_worn_out: bool,
+    /// How long the process has to be without programs for the last look not to count. [`EVERY`], but for tests.
+    a_break: Duration,
     dice: RandomState,
 }
 
@@ -252,6 +254,15 @@ fn bound_with(table: Table, held: impl FnMut() -> io::Result<u64> + Send + 'stat
     }
     *lock(&BOUND) = Some(Bound::new(Box::new(held), table));
     IS_BOUND.store(true, Ordering::Release);
+}
+
+/// For tests: how long a process has to be without programs for the look of before not to count, in place of the 250 ms
+/// of docs/memory.md. Then a test need not wait for it. After [`bound_process_at`].
+#[doc(hidden)]
+pub fn breaks_after(time: Duration) {
+    if let Some(bound) = &mut *lock(&BOUND) {
+        bound.a_break = time;
+    }
 }
 
 /// When to look for the first time after programs have begun to run.
@@ -447,6 +458,7 @@ impl Bound {
             last: None,
             began: None,
             is_worn_out: false,
+            a_break: EVERY,
             dice: RandomState::new(),
         }
     }
@@ -485,7 +497,7 @@ impl Bound {
         let is_new = self
             .next
             .zip(self.began)
-            .is_some_and(|(next, began)| began >= next + EVERY);
+            .is_some_and(|(next, began)| began >= next + self.a_break);
         if is_new {
             self.was = Where::Far;
             self.steps = 0;
