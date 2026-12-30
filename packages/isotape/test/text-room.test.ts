@@ -83,6 +83,22 @@ test("the room is one for all processes, also for those of another `Isotape`", t
   assert.ok(again >= 3, `${again} were sent again`);
 });
 
+// docs/memory.md and docs/neighbours.md: "a tenant with ever new texts takes at most an eighth from the others, and then pushes
+// out its own". Here also when others had more than an eighth before it came.
+for (const others of [{ a: 6, b: 6, c: 4 }, { a: 16 }, { a: 2, b: 2, c: 2, e: 2, f: 2, g: 2, h: 2, i: 2 }]) {
+  test(`a new tenant takes at most an eighth of a full room from tenants with ${JSON.stringify(others)} texts`, time, async (t) => {
+    // Each text counts its letters, 4 KiB and a frame of less than 512 bytes: 16 have room, and not 17. An eighth is 2 and a bit.
+    const letters = 96 * KIB;
+    const { room, run } = withRoom(t, 16 * (letters + 4 * KIB) + 8 * KIB, {});
+    for (const [tenant, texts] of Object.entries(others)) for (let i = 0; i < texts; i++) assert.equal(await run(tenant, program(i + 10, letters)), 1);
+    const bytesOf = () => Object.keys(others).reduce((all, tenant) => all + (room.state.shares.get(tenant)?.bytes ?? 0), 0);
+    const before = bytesOf();
+    assert.ok(before > room.most - letters, "the room is not full");
+    for (let i = 0; i < 12; i++) assert.equal(await run("new", program(i + 10, letters)), 1);
+    assert.ok(before - bytesOf() <= room.part, `${(before - bytesOf()) / room.part} eighths were taken from the others`);
+  });
+}
+
 test("a text that takes two bytes a character counts so", time, async (t) => {
   const { run } = withRoom(t, 1000 * KIB, {});
   // Two of one byte a character have room, and of two bytes only one.
