@@ -264,9 +264,8 @@ together come the 256 MiB for [large bytes](api.md#large-bytes).
 Honest programs take far less: the last four lines of the table are mostly there for hostile ones. The process can pass
 the sum by what programs take between two [looks](#how-does-isotape-hold-the-bound-of-a-process) at it, a few times a
 second and more often near the sum, and until they have stopped. A hostile tenant can keep it above for [some
-seconds](#how-far-can-a-process-be-above-it), by some 512 MiB, in `'shared-process'` by 256. In [one
-case](#how-far-can-a-process-be-above-it) a tenant can keep it above for as long as it likes, and we know no bound for
-how much.
+seconds](#how-far-can-a-process-be-above-it), by some 512 MiB, in `'shared-process'` by 256. While the process has [no
+program](#how-far-can-a-process-be-above-it), nobody looks, and for what ended programs leave in it we know no bound.
 
 ## What can all processes together take?
 
@@ -980,8 +979,8 @@ left](#how-far-can-a-process-be-above-it), but not past those 12.
 **A tenant can keep a process above [its bound](api.md#a-whole-process-has-a-bound) for some seconds, by 512 MiB, in
 `'shared-process'` by 256, and what its programs take in less than half a second.** That is on top of the bound for the
 most runs it had meanwhile: when some of them end, the bound falls, and what they leave can be there a little longer.
-More than the sum under [Memory to plan for](api.md#memory-to-plan-for) and this it is never, except in the case at the
-end of this section: for what ended programs can leave in the process we know no bound.
+More than the sum under [Memory to plan for](api.md#memory-to-plan-for) and this it is never, except while it has no
+program, as the end of this section says: for what ended programs can leave in the process we know no bound.
 
 What programs take in that half second can be more than the 512 MiB. In our test on Linux one program alone, with the
 default `heapMiB` and `buffersMiB` but 30 seconds of `cpuMs`, first left gaps between small buffers until its process
@@ -1004,15 +1003,19 @@ processes of a tenant take. What holds them together is [a limit around your
 service](api.md#a-limit-around-your-service). It counts your service and the processes of all tenants as one, and does
 not know whose they are.
 
-**One case has no such bound: a process that has no program at all again and again.** isotape does not look at the
-memory of a process while no program runs there. If that time is short, it counts as what the next look finds. After
-some 0.3 seconds or longer, what isotape found before does not count for the next program, because that one is not to
-pay for others.
+**While a process has no program, nobody looks at its memory.** If that time is short, it counts as what the next look
+finds. After some 0.3 seconds or longer, the next program does not pay for what isotape found before: nobody has to stop
+for the first look after the break. But if the process was past its bound at the last look before the break and is past
+it again at that first look after it, the process takes no more runs. The tenant's next run goes to another process, and
+this one ends when the runs it has are over. After that first look the rule is the usual one: a program that is still
+there when a second look finds the process past its bound ends with `'process-memory'`. A process that is within its
+bound at the first look after the break, because what was too much has gone meanwhile or never was, goes on taking runs.
 
-So a tenant can start programs that each end within a few hundredths of a second, before a second look, and start the
-next one only after such a longer break. Then nobody has to stop, and the process is not replaced for its memory as a
-whole, also if it is past its bound all the time because of what ended programs have left in it. The tenant can do so
-again with new programs, in its own process.
+So programs that each end within a few hundredths of a second, before a second look, with breaks between them, no
+longer keep a process above its bound for as long as a tenant likes: two looks in a row that find it so, with or
+without a break between them, are enough. What is left open is the time without a program. Nobody looks then, so what
+ended programs have left can stay above the bound until the next program comes and is looked at, or until the process
+has been idle for [`idleProcessMs`](api.md#processes-and-keepready) and is ended. How much that can be we do not know.
 
 ### Can an honest program end for what others left?
 

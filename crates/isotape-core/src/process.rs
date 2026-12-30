@@ -109,6 +109,8 @@ struct Bound {
     next: Option<Instant>,
     /// What the last look has found.
     was: Where,
+    /// The last look found the process past its bound. Unlike [`was`](Self::was), a while without programs keeps this.
+    was_past: bool,
     /// How many programs had to stop one by one since all of [`PATIENCE`] was there.
     steps: usize,
     /// The least that was found since the process came past the bound, and since the last of them had to stop.
@@ -451,6 +453,7 @@ impl Bound {
             table,
             next: None,
             was: Where::Far,
+            was_past: false,
             steps: 0,
             least: None,
             waited: Duration::ZERO,
@@ -491,13 +494,16 @@ impl Bound {
         are_strangers: bool,
         now: Instant,
     ) -> (Step, Instant) {
-        // Nobody was there for a while, so the last look says nothing, and whoever comes now is not to pay for it. We cannot know
-        // whether the process was past its bound all that time. What that leaves open: docs/memory.md, "How far can a process be above it?".
-        // But short programs, one after the other, do not put the second look off, and neither does a look that comes late.
+        // Nobody was there for a while, so whoever comes now is not to pay for the last look. We cannot know whether the process
+        // was past its bound all that time. But short programs, one after the other, do not put the second look off, and neither
+        // does a look that comes late.
         let is_new = self
             .next
             .zip(self.began)
             .is_some_and(|(next, began)| began >= next + self.a_break);
+        // If it is past its bound before the break and after it, what is too much is no program's that runs now: ended ones have
+        // left it. Else a tenant could keep the process so for as long as it likes, with short programs and breaks between them.
+        let is_left_past = is_new && self.was_past;
         if is_new {
             self.was = Where::Far;
             self.steps = 0;
@@ -509,6 +515,7 @@ impl Bound {
             _ => Where::Far,
         };
         let was = std::mem::replace(&mut self.was, is);
+        self.was_past = is == Where::Past;
         let last = self.last.replace(now).unwrap_or(now);
         let passed = now.saturating_duration_since(last);
         let delays_no_more = is == Where::Near && are_strangers && !self.is_worn_out;
@@ -541,6 +548,11 @@ impl Bound {
                 self.was = Where::Near;
                 Step::One
             }
+        } else if is_left_past && is == Where::Past && !self.is_worn_out {
+            // So nobody has to go for it, but no run comes any more, and the process is replaced when those that are here have
+            // ended. Whoever is near its bound after the break, or has given back what was too much, is reused.
+            self.waited = self.waited_past;
+            Step::NoMore
         } else if settles {
             if is == Where::Near {
                 // Two looks when that is over.
@@ -1063,19 +1075,29 @@ mod tests {
         }
     }
 
-    /// While no program is there the process is within its bound, and far from it.
+    /// While no program is there the process is within its bound, and far from it. Nobody has to go then, but a process that was
+    /// past its bound before and is again takes no more runs.
     #[test]
     fn a_while_without_programs_gives_the_patience_back() {
         for (excess, are_strangers) in [(1, false), (1, true), (0, true)] {
             let (mut bound, start) = (bound(), Instant::now());
             let mut now = start;
-            for _ in 0..2 {
+            for round in 0..2 {
                 bound.began = Some(now);
                 let nearly = now + PATIENCE - EVERY;
+                let mut is_first = true;
                 while now < nearly {
                     let (step, next) = bound.step(at(excess), Ended, are_strangers, now);
-                    assert_eq!(step, Step::Nothing);
-                    now = next;
+                    let is_left_past = round == 1 && is_first && excess > 0;
+                    assert_eq!(
+                        step,
+                        if is_left_past {
+                            Step::NoMore
+                        } else {
+                            Step::Nothing
+                        }
+                    );
+                    (now, is_first) = (next, false);
                 }
                 now += 5 * PATIENCE;
             }
@@ -1195,7 +1217,7 @@ mod tests {
         }
     }
 
-    /// What was found before all programs had ended says nothing about the next ones.
+    /// What was found before all programs had ended is nothing the next ones pay for. That it is still there keeps others away.
     #[test]
     fn after_a_while_without_programs_all_begins_anew() {
         let (mut bound, now) = (bound(), Instant::now());
@@ -1203,11 +1225,46 @@ mod tests {
         assert_eq!(bound.step(at(1), Ended, false, now).0, Step::Nothing);
         let (later, much) = (now + 2 * PATIENCE, 2 * MEANWHILE);
         bound.began = Some(later);
-        for _ in 0..3 {
-            let step = bound.step(at(much), Ended, false, later).0;
-            assert_eq!(step, Step::Nothing);
-        }
+        let steps = [(); 3].map(|()| bound.step(at(much), Ended, false, later).0);
+        assert_eq!(steps, [Step::NoMore, Step::Nothing, Step::Nothing]);
         assert_eq!(bound.steps, 0);
+    }
+
+    /// Past the bound before a break and after it: ended programs have left that, and short ones with breaks between them could
+    /// keep it so for ever. Nobody has to stop for that look, but nobody else comes. Whatever was there before, a process that
+    /// has given back what was too much in the break is reused, and so is one that is only near the bound after it.
+    #[test]
+    fn past_the_bound_before_and_after_a_break_the_process_takes_no_more_runs() {
+        for (before, after, are_strangers, expected) in [
+            (1, 1, false, Step::NoMore),
+            (1, 1, true, Step::NoMore),
+            (1, -NOT_FAR, false, Step::Nothing),
+            (1, 0, false, Step::Nothing),
+            (0, 1, false, Step::Nothing),
+            (-NOT_FAR, 1, true, Step::Nothing),
+        ] {
+            for leaves in [Nobody, Stopped, Ended] {
+                let (mut bound, now) = (bound(), Instant::now());
+                assert_eq!(
+                    bound.step(at(before), leaves, are_strangers, now).0,
+                    Step::Nothing
+                );
+                let later = now + 2 * EVERY;
+                bound.began = Some(later);
+                let step = bound.step(at(after), leaves, are_strangers, later).0;
+                assert_eq!(
+                    step, expected,
+                    "{before} {after} {are_strangers} {leaves:?}"
+                );
+                if expected == Step::NoMore {
+                    // It is said once, and nothing else follows from it after the next break.
+                    let even_later = bound.next.unwrap() + 2 * EVERY;
+                    bound.began = Some(even_later);
+                    let again = bound.step(at(after), leaves, are_strangers, even_later).0;
+                    assert_eq!(again, Step::Nothing);
+                }
+            }
+        }
     }
 
     /// Programs that end one after the other, others before them and others behind: somebody is always on its way out.
@@ -1350,8 +1407,8 @@ mod tests {
         }
     }
 
-    /// If nobody was there to look for a while, the last look says nothing. But whoever only runs short programs, one after the
-    /// other, does not put the second look off for ever.
+    /// If nobody was there to look for a while, the last look is nothing the next program pays for: it only keeps others away. But
+    /// whoever only runs short programs, one after the other, does not put the second look off for ever.
     #[test]
     fn a_look_of_long_ago_does_not_count() {
         let (mut bound, now) = (bound(), Instant::now());
@@ -1361,7 +1418,7 @@ mod tests {
             bound.step(at(1), Nobody, false, now + after).0
         };
         assert_eq!(step(Duration::ZERO), Step::Nothing);
-        assert_eq!(step(SOON + EVERY), Step::Nothing);
+        assert_eq!(step(SOON + EVERY), Step::NoMore);
         assert_eq!(step(2 * SOON + EVERY * 3 / 2), Step::One);
     }
 
@@ -1503,7 +1560,8 @@ mod tests {
         let looks = |began, now| act(look(now).unwrap(), &[&runs], began, now).1;
         assert_eq!(looks(Some(start), start), None);
         let later = start + 10 * EVERY;
-        assert_eq!(looks(Some(later), later), None);
+        // It goes on, and nobody else comes: the process was past its bound before too.
+        assert_eq!(looks(Some(later), later), Some(WornOut { all_go: false }));
         let all_go = Some(WornOut { all_go: true });
         assert_eq!(looks(Some(later), later + SOON), all_go);
     }
