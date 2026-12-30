@@ -907,7 +907,7 @@ brought so far.
 |---|---|---|
 | the reader, as at the start | it waits in `read` | It has read answers, and one read of the pipe brought each of them whole. If one did not, the reader goes on until that was so 16 times in a row. Nothing else is in the buffer, no message has come in part, and there is one run, which goes on: then nobody has it. That is said under the lock of the run, in one step with handing over the answer. In all other cases the reader goes on |
 | nobody | the program computes, and may wait again soon | The program waits: it has the turn, under the lock of its run too. Or the reader finds, after 250 µs, that the program has not waited meanwhile, or the run ends: the reader has it |
-| the program | it waits in `poll` for the pipe and for the *bell*, a pipe of the process to itself | see below |
+| the program | it waits in `poll` for the pipe and for the *bell*, a pipe of the process to itself. On Linux it [looks for a moment](#before-it-sleeps) before it sleeps there | see below |
 
 When `poll` returns, the program reads the pipe once if something is there. If that is nothing but whole answers for its own
 run, it takes them, by the same checks as the reader. Then nobody has the turn. But if something else is there, it has
@@ -933,6 +933,22 @@ again. The answer may take long, and else each timer would wake the reader once 
   the turn until the program has waited for longer.
 
 Reading its answers counts toward the program's [`cpuMs`](api.md#limits).
+
+### Before it sleeps
+
+To wake a thread that sleeps takes a good part of a small host call. So on Linux a program that has the turn first looks for 50 µs, again
+and again, whether something has come, and sleeps only then. A function that has its result at once answers within that.
+
+- **It looks with a `poll` that does not wait**, for the pipe and the bell alike, so a stop or a `cancel` is seen no later than in
+  its sleep. Between two looks it lets other threads have the processor (`sched_yield`): with few processors that is the
+  service, which is to answer.
+- **If nothing came within the 50 µs, it was in vain,** also if the answer is there right after: then others needed the
+  processor. The next 16 waits begin with sleep, and twice as many each time that it was in vain again, up to 1024. An answer in
+  time halves that number. So a slow function, or a machine with more to do than processors, costs a look now and then.
+- **A timer that is due within the 50 µs** makes the program wait as before, and counts for nothing.
+- The number belongs to the process, not to the run: many runs have only a few calls each.
+- That time counts toward `cpuMs`: the program's thread is at work.
+- **Not on macOS**: on virtual Macs of GitHub one call after another took 12 to 25 % longer with it.
 
 ## Which threads give way
 
