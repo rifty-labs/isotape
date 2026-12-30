@@ -580,7 +580,8 @@ then, some of its own waste may not be counted.
 
 **The worst for a tenant that has done nothing:** in `'shared-process'` it is named, and until the old process is gone each new run of it gets a process
 of its own. isotape ends no run for it and refuses no module. But each of these runs compiles its program anew, so one that only just fits can reach its limit:
-see "What an honest tenant can lose by it" below. In the default placement only the first run in the new process does.
+see "What an honest tenant can lose by it" below. In the default placement the first two runs of a program in the new process do, and later
+ones until its compiled form is ready: [When is a compiled form made?](memory.md#when-is-a-compiled-form-made)
 
 **Why it stays so.** Whatever isotape forgave a call as another tenant's, a hostile one could use to hide its waste. We tried it for the one piece: 70 calls
 that wasted one each, beside tiny programs under a second name, were charged with none. And pieces that a program has just left look like wasted ones. So
