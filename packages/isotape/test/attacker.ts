@@ -592,6 +592,15 @@ const attacks: Record<string, () => void> = {
       ended(run, Uint8Array.of(9));
     });
   },
+  /** Ends the first run when the second comes, and then has no room for that one: what the first held is not free yet. */
+  "no room, and nobody else there": () => {
+    send(Kind.hello, 0, writeHello);
+    onStart((run) => {
+      if (run !== 2) return;
+      ended(1, ok);
+      ended(run, Uint8Array.of(9));
+    });
+  },
   /** Calls from each of eight runs with a text of 100 000 characters. All end in one piece, and with that it ends itself. */
   "ends with many values": () => {
     send(Kind.hello, 0, writeHello);

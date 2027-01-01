@@ -355,6 +355,32 @@ test("a process that had no room for a run is the last to be asked until those t
   assert.equal(worker.idle, true);
 });
 
+// The worker sends a run away after a quarter of a second, and what it waited for there may still not be free. In the same
+// process it would wait for that again, and without a bound: now that program had ended before it came.
+for (const maxProcesses of [64, 1]) {
+  test(`a run that found no room is not given to that process again, also if nobody else is there any more, one of ${maxProcesses}`, time, async (t) => {
+    const pool = new Pool(readPoolOptions({ placement: "shared-process", maxProcesses }), starterOf("no room, and nobody else there"));
+    t.after(async () => {
+      const closed = pool.close(true);
+      for (const process of pool.state.processes) process.end();
+      await closed;
+      assert.deepEqual(seen.wrong, []);
+    });
+    const seen = watchSteps(t);
+    const starts = t.mock.method(WorkerProcess.prototype, "start");
+    const first = pool.run(request({ tenant: "a", limits: { wallMs: 100_000 } }));
+    void pool.run(request({ tenant: "b", limits: { wallMs: 100_000 } }));
+    assert.equal((await first).status, "ok");
+    await until(() => starts.mock.callCount() === 3);
+    const [there, asked, again] = starts.mock.calls.map((call) => ({ run: call.arguments[0], process: call.this as WorkerProcess }));
+    assert.equal(asked!.process, there!.process);
+    assert.equal(again!.run, asked!.run);
+    assert.notEqual(again!.process, asked!.process);
+    // Where there may be no other one, it has one of its own.
+    assert.equal(again!.process.isForOne, maxProcesses === 1);
+  });
+}
+
 test("what a run waited in its process is a part of what it waited", time, async (t) => {
   const result = await open(t, "waited")();
   assert.ok(result.status === "ok" && result.usage.waitedMs > 86_400_000);
