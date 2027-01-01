@@ -557,8 +557,10 @@ the group of the service, such as a systemd unit or a container
   the gap remains, a small worker needs only one read. Any part of that reading that might be files counts
   against its room to grow. The workers' group includes workers of other starters and those in `common`.
 - *Changing limits.* Limits fall for individual workers first and rise for all first. If the workers already
-  have more than a reduced budget, the starter ends the worker whose group has most and reports `memory`.
-  In `common` it compares processes. Linux can drop a process from `cgroup.procs` before returning its
+  have more than a reduced budget, the starter ends the largest worker and reports `memory`. A worker with a group
+  of its own counts by that group, less the files, and one in `common` by `RssAnon`, `VmSwap` and `VmPTE`. What no
+  number of a process shows, such as shared memory or the kernel's records of sockets, counts for the first and not
+  for the second. A tie goes to the one in `common`. Linux can drop a process from `cgroup.procs` before returning its
   memory. If `pids.current` counts more threads than the starter can account for, the first worker
   inspection that sees the difference sets aside one inspection interval for memory to return.
   The interval stays fixed even if a start finds no room and the starter looks again immediately.

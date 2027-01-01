@@ -94,8 +94,9 @@ pub struct WorkerGroups {
 pub enum Fullest {
     /// With the bytes.
     Worker(u32, u64),
-    /// The processes that share one, of all starters, and the group's count of threads.
-    Common(Vec<u32>, u64),
+    /// The processes that share one, of all starters, and the group's count of threads. Then the fullest group of one worker: its bytes,
+    /// and its number if that worker is of this starter.
+    Common(Vec<u32>, u64, (u64, Option<u32>)),
     /// A worker of another starter, which sees the same. Or there is none.
     Other,
 }
@@ -360,30 +361,34 @@ impl WorkerGroups {
 
     /// Also by memory that no number of a process shows.
     pub fn fullest(&self) -> io::Result<Fullest> {
-        let mut most = (0, PathBuf::new());
+        let (mut common, mut of_one) = ((0, PathBuf::new()), (0, PathBuf::new()));
         for entry in fs::read_dir(&self.layout.workers)? {
             let folder = entry?.path();
             // A file, or a group that has just gone.
             let Ok(has) = Has::open(&folder).and_then(|mut has| has.kept()) else {
                 continue;
             };
+            let most = match folder.ends_with(COMMON) {
+                true => &mut common,
+                false => &mut of_one,
+            };
             if has.bytes > most.0 {
-                most = (has.bytes, folder);
+                *most = (has.bytes, folder);
             }
         }
-        let (bytes, folder) = most;
-        if folder.ends_with(COMMON) {
-            let listed = processes(&folder)?;
-            let threads = fs::read_to_string(folder.join("pids.current"))?
+        let (bytes, folder) = of_one;
+        let ours = self.of.iter().find(|(_, group)| group.folder == folder);
+        let ours = ours.map(|(number, _)| *number);
+        // All in it together have more, but one of them need not: the starter compares that worker with each of them.
+        if common.0 > bytes {
+            let listed = processes(&common.1)?;
+            let threads = fs::read_to_string(common.1.join("pids.current"))?
                 .trim()
                 .parse()
                 .map_err(io::Error::other)?;
-            return Ok(Fullest::Common(listed, threads));
+            return Ok(Fullest::Common(listed, threads, (bytes, ours)));
         }
-        let worker = self.of.iter().find(|(_, group)| group.folder == folder);
-        Ok(worker.map_or(Fullest::Other, |(number, _)| {
-            Fullest::Worker(*number, bytes)
-        }))
+        Ok(ours.map_or(Fullest::Other, |number| Fullest::Worker(number, bytes)))
     }
 
     /// When all workers have ended or are about to.

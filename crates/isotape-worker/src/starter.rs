@@ -712,7 +712,7 @@ impl Starter {
                 self.memory_wait = None;
                 Some((number, bytes))
             }
-            system::Fullest::Common(processes, mut missing) => {
+            system::Fullest::Common(processes, mut missing, (beside, own)) => {
                 // Also those of other starters.
                 if processes.iter().any(|id| is_ending(None, *id)) {
                     return Ok(());
@@ -744,7 +744,12 @@ impl Starter {
                 ) {
                     return Ok(());
                 }
-                ours
+                // A worker with a group of its own can have more than each that shares one. What no number of a process
+                // shows counts for its group but not for them, so a tie goes to them.
+                match most {
+                    Some((_, bytes)) if bytes >= beside => ours,
+                    _ => own.map(|number| (number, beside)),
+                }
             }
             system::Fullest::Other => {
                 self.memory_wait = None;

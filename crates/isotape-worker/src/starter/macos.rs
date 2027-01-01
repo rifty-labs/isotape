@@ -44,7 +44,7 @@ pub enum Place {}
 #[expect(dead_code, reason = "there are no groups here")]
 pub enum Fullest {
     Worker(u32, u64),
-    Common(Vec<u32>, u64),
+    Common(Vec<u32>, u64, (u64, Option<u32>)),
     Other,
 }
 
