@@ -221,6 +221,25 @@ test("a run is one message there and one back, in one write", time, async (t) =>
   assert.deepEqual(take(), { sent: ["start"], received: ["ended"], writes: 1, tenants: [numberOf("a")] });
 });
 
+test("in the default placement the first two runs of a program in a tenant's new process compile it", time, async (t) => {
+  // docs/neighbours.md, "What an honest tenant can lose by it": "In the default placement the first two runs of a program
+  // in the new process do, and later ones until its compiled form is ready." A run takes the form only if one was made
+  // after an earlier run in the same process, and `ended` says when that happens.
+  const { run } = open(t, { maxProcesses: 1, keepReady: "nothing" });
+  const take = watch(t);
+  const code = "export default (x) => x + 1";
+  // The tenant has run the program before, in a process of its own.
+  for (let i = 0; i < 2; i++) assert.equal((await run("a", { code })).status, "ok");
+  // Another tenant takes the only place, so the tenant's next run gets a new process.
+  assert.equal((await run("b")).status, "ok");
+  take();
+  assert.equal((await run("a", { code })).status, "ok");
+  assert.deepEqual(take().sent, ["hello", "text", "start"], "a new process, which is sent the program again");
+  assert.equal(take.makesForm(), false, "no form is made after the first run, so the second one compiles too");
+  assert.equal((await run("a", { code })).status, "ok");
+  assert.deepEqual(take().sent, ["start"], "the second run is in the same new process");
+});
+
 test("a run costs a message more if its program holds much at its end, and only then", time, async (t) => {
   const { run } = open(t, { maxProcesses: 1, keepReady: "nothing" });
   const take = watch(t);
