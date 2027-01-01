@@ -83,19 +83,26 @@ test("the room is one for all processes, also for those of another `Isotape`", t
   assert.ok(again >= 3, `${again} were sent again`);
 });
 
-// docs/memory.md and docs/neighbours.md: "a tenant with ever new texts takes at most an eighth from the others, and then pushes
-// out its own". Here also when others had more than an eighth before it came.
-for (const others of [{ a: 6, b: 6, c: 4 }, { a: 16 }, { a: 2, b: 2, c: 2, e: 2, f: 2, g: 2, h: 2, i: 2 }]) {
-  test(`a new tenant takes at most an eighth of a full room from tenants with ${JSON.stringify(others)} texts`, time, async (t) => {
+// docs/memory.md, the ⚠️ under "How much room is there for source texts?": a tenant with ever new texts takes from the others
+// until it has as much as the one with the most, half of the room at most, and an eighth only if nobody had more than that.
+for (const [others, eighths, share] of [
+  [{ a: 6, b: 6, c: 4 }, 2, "two eighths"],
+  [{ a: 16 }, 4, "half"],
+  [{ a: 2, b: 2, c: 2, e: 2, f: 2, g: 2, h: 2, i: 2 }, 1, "an eighth"],
+] as const) {
+  test(`a new tenant takes ${share} of a full room from tenants with ${JSON.stringify(others)} texts`, time, async (t) => {
     // Each text counts its letters, 4 KiB and a frame of less than 512 bytes: 16 have room, and not 17. An eighth is 2 and a bit.
     const letters = 96 * KIB;
     const { room, run } = withRoom(t, 16 * (letters + 4 * KIB) + 8 * KIB, {});
     for (const [tenant, texts] of Object.entries(others)) for (let i = 0; i < texts; i++) assert.equal(await run(tenant, program(i + 10, letters)), 1);
-    const bytesOf = () => Object.keys(others).reduce((all, tenant) => all + (room.state.shares.get(tenant)?.bytes ?? 0), 0);
-    const before = bytesOf();
-    assert.ok(before > room.most - letters, "the room is not full");
+    const textsOf = (tenant: string) => room.state.shares.get(tenant)?.texts.size ?? 0;
+    const left = () => Object.keys(others).map(textsOf);
+    assert.equal(left().reduce((all, texts) => all + texts), 16, "the room is not full");
     for (let i = 0; i < 12; i++) assert.equal(await run("new", program(i + 10, letters)), 1);
-    assert.ok(before - bytesOf() <= room.part, `${(before - bytesOf()) / room.part} eighths were taken from the others`);
+    const taken = 16 - left().reduce((all, texts) => all + texts);
+    assert.ok(taken <= 8, `${taken} of 16 were taken from the others`);
+    assert.equal(taken, 2 * eighths);
+    assert.equal(textsOf("new"), eighths === 1 ? 2 : Math.max(...left()));
   });
 }
 
