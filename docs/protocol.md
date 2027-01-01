@@ -847,6 +847,8 @@ On top of that:
   long as the array does; without that condition a program could keep far more than `buffersMiB` counts for it. If
   the condition does not hold, it is copied like any other. For the room in the limit V8 is asked for a buffer of the
   same length, which goes back at once and is never written to: so V8 collects garbage and refuses as for a copy.
+  If that is a large buffer, its place among the [1,024 a program can have](memory.md#how-are-buffers-counted) stays
+  with the array until the array goes.
 - **Long bytes in the file** are copied straight into the memory of the array. V8 makes that as for any array of the program,
   but without zeros first. From 4 MiB on the worker asks the system for it in pages of 2 MiB: in pages of 4 KiB it takes
   longer to get than to fill.

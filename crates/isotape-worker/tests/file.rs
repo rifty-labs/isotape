@@ -248,7 +248,6 @@ fn large_job<'a>(code: &'a str, host: &'a [&'a str]) -> Job<'a> {
     Job {
         host,
         buffers_mib: 1200,
-        host_calls: 2000,
         ..Job::new(code)
     }
 }
@@ -313,6 +312,30 @@ fn a_large_array_counts_the_same_by_the_pipe_and_by_the_file_beside_one_that_has
     };
     let by = [By::Pipe, By::File];
     assert_eq!(by.map(outcome), by.map(expected));
+}
+
+/// An array of 64 to 960 KiB stays in its message, too, and is none of the large ones. The large buffer that goes next, on
+/// the same thread, still gives back its place: the program can make all 1,024 after it.
+#[test]
+fn a_large_buffer_gives_back_its_place_after_a_smaller_array_came_by_the_pipe() {
+    const SMALLER: usize = 100 << 10;
+    let code = format!(
+        "{MORE} export default async (_, {{ ask }}) => {{
+           const smaller = await ask();
+           // Its memory goes at once, and not when V8 collects garbage on a thread of its own.
+           new ArrayBuffer(LARGE).transfer(0);
+           const made = [];
+           const refused = more(made);
+           return `${{smaller.length}}, ${{made.length}} ${{refused}}`;
+         }}"
+    );
+    let mut service = Service::new();
+    let run = service.start(&large_job(&code, &["ask"]));
+    let call = service.call_of(run);
+    service.answer(&call, &Model::Bytes(vec![7; SMALLER]));
+    let ended = service.end_of(run);
+    service.close().assert_quiet();
+    assert_eq!(said(&ended), format!("{SMALLER}, 1024 RangeError"));
 }
 
 /// The text a run gave, or how it ended.
