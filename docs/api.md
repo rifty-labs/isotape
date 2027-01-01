@@ -276,20 +276,21 @@ again](#when-memory-runs-out).
   own](neighbours.md#by-the-memory-of-the-process), all together can take `max(maxProcesses, maxRuns + 1) × (heapMiB +
   buffersMiB + 1.8 GiB)`: with the defaults and `maxProcesses: 64` that is 128 GiB, with `maxProcesses: 33` 66 GiB,
   [because](memory.md#why-does-a-small-maxprocesses-not-bound-it) idle processes of all stay beside those of single
-  runs. The 1.8 GiB are for the default `outputBytes` and `valueBytes`: add twice what you raise them by. It takes a
-  hostile program in each process to reach that sum. For an honest one count `heapMiB` + `buffersMiB`, the process
-  itself, and the working memory it needs, as a rule far below 100 MiB. If many hostile tenants attack with programs
-  that do not stop, it can be [more](memory.md#how-many-processes-and-programs-can-there-be-when-somebody-attacks): 113
-  GiB with the defaults, for the heaps and buffers alone.
+  runs. The 1.8 GiB are for the default `outputBytes` and `valueBytes`: add twice what you raise them by. What ended
+  programs still hold can [come on top](memory.md#why-does-a-small-maxprocesses-not-bound-it), up to 4 GiB in an idle
+  process for about half a minute. For an honest program count `heapMiB` + `buffersMiB`, the process itself, and the
+  working memory it needs, as a rule far below 100 MiB. If many hostile tenants attack with programs that do not stop,
+  it can be [more](memory.md#how-many-processes-and-programs-can-there-be-when-somebody-attacks): 113 GiB with the
+  defaults, for the heaps and buffers alone.
 - **To choose `maxRuns` for your machine by that sum in `'shared-process'`,** divide the memory you have for workers by
   what one such process may take, `heapMiB + buffersMiB + 1.8 GiB`, and take one off. Give `maxProcesses` no more than
   that `maxRuns` + 1, or the sum grows with it, as in the point before. If less than 1 is left, the machine cannot hold
   this sum, and only the [limit around the service](#a-limit-around-your-service) holds against hostile programs. For
   programs you trust, choose `maxRuns` then by what an honest one needs, as in the point before. The limit around the
-  service is also what holds programs that do not stop, which the sum leaves out. In the default placement the runs at
-  work take no more than this sum either. But idle processes come on top, up to `maxProcesses` together with the busy
-  ones, and the [spare one](#processes-and-keepready): [what each place costs](memory.md#how-do-i-choose-maxprocesses).
-  Programs that do not stop come on top here too: [how
+  service is also what holds programs that do not stop and what ended ones still hold, which the sum leaves out. In the
+  default placement the runs at work take no more than this sum either. But idle processes come on top, up to
+  `maxProcesses` together with the busy ones, and the [spare one](#processes-and-keepready): [what each place
+  costs](memory.md#how-do-i-choose-maxprocesses). Programs that do not stop come on top here too: [how
   many](memory.md#how-many-processes-and-programs-can-there-be-when-somebody-attacks).
 - **A program that [does not stop](#programs-that-do-not-stop) counts toward `maxRunsPerTenant` until it is gone,** but
   not toward `maxRuns`, or one tenant could keep all others waiting. The same goes for one that held 16 MiB or more at

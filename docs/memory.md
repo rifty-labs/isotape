@@ -271,10 +271,11 @@ how much.
 ## What can all processes together take?
 
 **Short:** in `'shared-process'`, once the tenants have processes of their own, up to `max(maxProcesses, maxRuns + 1) ×
-(heapMiB + buffersMiB + 1.8 GiB)`, which takes a hostile program in each process: 128 GiB with the defaults and
-`maxProcesses: 64`, 66 GiB with `maxProcesses: 33`. Honest programs take far less. In both placements many hostile
-tenants [can take more](#how-many-processes-and-programs-can-there-be-when-somebody-attacks), with programs that do not
-stop. A small `maxProcesses` alone bounds none of this.
+(heapMiB + buffersMiB + 1.8 GiB)`: 128 GiB with the defaults and `maxProcesses: 64`, 66 GiB with `maxProcesses: 33`.
+Honest programs take far less. What ended programs still hold can [come on
+top](#why-does-a-small-maxprocesses-not-bound-it). In both placements many hostile tenants [can take
+more](#how-many-processes-and-programs-can-there-be-when-somebody-attacks), with programs that do not stop. A small
+`maxProcesses` alone bounds none of this.
 
 All processes together: programs hold at most `maxRuns × (heapMiB + buffersMiB)` in their heaps and buffers, with the
 defaults 32 × 256 MiB = 8 GiB.
@@ -323,20 +324,20 @@ and its working memory, up to the bound of [one process](api.md#a-whole-process-
 its bound, the runs of each tenant that was in it have [processes of their
 own](neighbours.md#by-the-memory-of-the-process) for a while, one for each run. A hostile tenant that comes under new
 names can bring that about for all tenants. Then there are up to the larger of `maxProcesses` and `maxRuns + 1`
-[processes](api.md#processes-and-keepready): processes of all that are idle stay beside the new ones. Each has a single
-run or none, and so, but for [moments](#how-far-can-a-process-be-above-it), at most what the
-[table](api.md#memory-to-plan-for) has for one: `heapMiB` + `buffersMiB` + 1.8 GiB, 2.0 GiB with the defaults, and its
-copy of the shared bytes. So all together take up to `max(maxProcesses, maxRuns + 1) × (heapMiB + buffersMiB + 1.8
-GiB)`: with the default `maxRuns` of 32 and `maxProcesses` of 64 that is 128 GiB, and 512 GiB with 256, the default
-`maxProcesses` from 64 GiB of memory on. An idle one can hold more for about half a minute after its runs: the heaps of
-programs that ended there, up to 4 GiB in `'shared-process'`, see [what each place
-costs](#how-do-i-choose-maxprocesses). So this sum is a bound only outside that time:
-[#545](https://github.com/rifty-labs/isotape/issues/545). For at most `maxRuns + 1` processes, take a `maxProcesses` of
-`maxRuns + 1` or less: with 33 that is 66 GiB, with a `maxRuns` of 4 and a `maxProcesses` of 5 it is 10 GiB. Whether
-isotape is to do that by itself: [#544](https://github.com/rifty-labs/isotape/issues/544). The 1.8 GiB are for the
-default `outputBytes` and `valueBytes`: add twice what you raise them by. It takes a hostile program in each process to
-reach that sum. For an honest one count `heapMiB` + `buffersMiB`, the process itself, and the working memory it needs,
-as a rule far below 100 MiB. Programs that do not stop are not in this sum: [with them it can be
+[processes for runs](api.md#processes-and-keepready): processes of all that are idle stay beside the new ones. For each
+count, but for [moments](#how-far-can-a-process-be-above-it), what the [table](api.md#memory-to-plan-for) has for one
+run: `heapMiB` + `buffersMiB` + 1.8 GiB, 2.0 GiB with the defaults, and its copy of the shared bytes. So without these
+copies all together take up to `max(maxProcesses, maxRuns + 1) × (heapMiB + buffersMiB + 1.8 GiB)`: with the default
+`maxRuns` of 32 and `maxProcesses` of 64 that is 128 GiB, and 512 GiB with 256, the default `maxProcesses` from 64 GiB
+of memory on. An idle one can hold more for about half a minute after its runs: the heaps of programs that ended there,
+up to 4 GiB in `'shared-process'`, see [what each place costs](#how-do-i-choose-maxprocesses). In that time this sum is
+no bound: [#545](https://github.com/rifty-labs/isotape/issues/545). For at most `maxRuns + 1` processes for runs, take a
+`maxProcesses` of `maxRuns + 1` or less: with 33 that is 66 GiB, with a `maxRuns` of 4 and a `maxProcesses` of 5 it is
+10 GiB. Whether isotape is to do that by itself: [#544](https://github.com/rifty-labs/isotape/issues/544). The 1.8 GiB
+are for the default `outputBytes` and `valueBytes`: add twice what you raise them by. For an honest program count
+`heapMiB` + `buffersMiB`, the process itself, and the working memory it needs, as a rule far below 100 MiB. Programs
+that do not stop are not in this sum, nor ended ones whose memory is [not free
+yet](#when-is-the-place-of-a-run-free-again): [with them it can be
 more](#how-many-processes-and-programs-can-there-be-when-somebody-attacks).
 
 **A program that [does not stop](api.md#programs-that-do-not-stop) counts toward `maxRunsPerTenant` until it is gone,**

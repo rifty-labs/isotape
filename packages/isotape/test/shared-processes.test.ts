@@ -62,7 +62,7 @@ for (const [maxProcesses, most] of [[4, 4], [3, 3]] as const) {
     assert.ok(own.every(({ process }) => process.isForOne));
 
     // docs/memory.md, "Why does a small `maxProcesses` not bound it?": up to the larger of `maxProcesses` and `maxRuns + 1`,
-    // each with a single run or none. With a `maxProcesses` of `maxRuns + 1` an idle one ends for a new one.
+    // idle ones of all beside those of single runs. With a `maxProcesses` of `maxRuns + 1` an idle one ends for a new one.
     assert.deepEqual({ pool: all().length, system: workers().length }, { pool: most, system: most });
     const runs = all().map(({ runs }) => [...runs].length).sort();
     assert.deepEqual(runs, [...Array(most - 2).fill(0), 1, 1]);
