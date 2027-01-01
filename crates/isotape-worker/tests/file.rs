@@ -170,7 +170,7 @@ fn a_file_that_can_be_written_is_refused() {
     silent(&writer).end().assert_said(1, "open for writing");
 }
 
-/// From about 960 KiB on a buffer is large: docs/api.md, "A program can have 1,024 large buffers at a time".
+/// From about 960 KiB on a buffer is large: docs/api.md, "Memory of a program".
 const LARGE: usize = 961 << 10;
 
 /// Makes large buffers into `made` until one is refused, and says how.
@@ -253,9 +253,9 @@ fn large_job<'a>(code: &'a str, host: &'a [&'a str]) -> Job<'a> {
     }
 }
 
-/// docs/api.md, "A program can have 1,024 large buffers at a time", and docs/memory.md, "There are limits for the
-/// addresses they take, too": an array that the program keeps where its answer came is one of the 1,024, as one copied
-/// out of the file is, until the program lets go of it. One answer more is a `RangeError` of its call, and the run goes on.
+/// docs/api.md, "Memory of a program", and docs/memory.md, "There are limits for the addresses they take, too":
+/// an array that the program keeps where its answer came is one of the 1,024, as one copied out of the file is, until
+/// the program lets go of it. One answer more is a `RangeError` of its call, and the run goes on.
 #[test]
 fn a_large_array_counts_the_same_by_the_pipe_and_by_the_file() {
     const KEPT: usize = 100;
