@@ -1952,8 +1952,9 @@ pub(crate) mod tests {
     }
 
     /// The docs say that the [`PATIENCE`] for those that are about to go begins when the waiter has its turn and there is room, not before:
-    /// the time it waited for the turn of another does not count. Another one keeps the turn for longer than that, then has its piece.
-    /// There is a millisecond at least between two looks, except that the first two come at once.
+    /// the time it waited for the turn of another does not count. Another one keeps the turn for longer than the half second of the docs,
+    /// then has its piece: the waiter has more time here, and nothing but that may end its wait for the turn. There is a millisecond at
+    /// least between two looks, except that the first two come at once.
     #[test]
     fn whoever_has_room_lets_it_pass_from_its_own_turn_on_and_not_longer_than_its_patience() {
         if !is_alone(
@@ -1964,8 +1965,8 @@ pub(crate) mod tests {
         // The 50 milliseconds of the docs.
         assert_eq!(PATIENCE, Duration::from_millis(50));
         const PATIENCE_IN_LOOKS: usize = PATIENCE.as_millis() as usize + 1;
-        // Later than the PATIENCE after the first look.
-        const OWN_TURN: usize = PATIENCE_IN_LOOKS + 10;
+        // Later than the half second after the first look, and so than the PATIENCE.
+        const OWN_TURN: usize = LONGEST_WAIT.as_millis() as usize + 10;
         reserved(START, RANGE_BYTES);
         let leaving = with_code(3, 1, 0, MARK / MIB);
         assert!(wait_for_room(1, &Cell::new(LONGEST_WAIT)));
@@ -1975,6 +1976,10 @@ pub(crate) mod tests {
         at_every_look_counted({
             let looks = looks.clone();
             move |look| {
+                assert!(
+                    look <= OWN_TURN + PATIENCE_IN_LOOKS,
+                    "it lets the room pass again and again"
+                );
                 looks.set(look);
                 if look == OWN_TURN {
                     has_taken(1);
@@ -1982,14 +1987,17 @@ pub(crate) mod tests {
             }
         });
         // However long the test takes.
-        let left = Cell::new(Duration::from_secs(10_000));
+        let hours = Duration::from_secs(10_000);
+        let left = Cell::new(hours);
         assert!(wait_for_room(2, &left));
         ONCE_IT_TAKES_ITS_TURN.take();
+        // All of its time was there for the turn of another, not a part of it.
+        assert!(left.get() > hours / 2);
         assert!(open() > ENOUGH_FOR_ALL && open() <= MARK);
         let looks = looks.get();
-        // It let the room pass at the look at which it had its turn first, and went on within the PATIENCE after that.
+        // It let the room pass at the look at which it had its turn first.
         assert!(
-            looks > OWN_TURN && looks <= OWN_TURN + PATIENCE_IN_LOOKS,
+            looks > OWN_TURN,
             "it had its turn first at look {OWN_TURN} and went on at look {looks}"
         );
         assert_eq!((takes(), WAITS.get()), (Some(2), 1));
