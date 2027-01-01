@@ -37,7 +37,8 @@ pub(crate) struct Taken {
     /// Of the addresses that `malloc` keeps, in bytes, since [`NO_MORE_RUNS`]. Before that nobody counts. If V8 takes a piece for itself on
     /// another thread at the same moment, that one can be in here, too.
     of_the_rest: AtomicUsize,
-    /// Mappings that are there now. V8 gives back buffers on threads of its own, too.
+    /// Mappings that are there now, and arrays that stay in their message in place of one: see [`keeping_a_mapping`].
+    /// V8 gives back buffers on threads of its own, too.
     mappings: Mutex<usize>,
 }
 
@@ -49,6 +50,15 @@ impl Taken {
 
 thread_local! {
     static REFUSES_NOBODY: Cell<bool> = const { Cell::new(false) };
+    static KEEPS_A_MAPPING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Runs `body`, in which this thread may free a large buffer: its memory goes, but the program still counts a mapping for it. Whether that
+/// happened: then whoever has the bytes instead calls [`is_unmapped`] when they go, so that they count as any large buffer does.
+pub(crate) fn keeping_a_mapping(body: impl FnOnce()) -> bool {
+    KEEPS_A_MAPPING.set(true);
+    body();
+    !KEEPS_A_MAPPING.replace(false)
 }
 
 /// While V8 loads a state in `body` a buffer is refused only if the system has no room: V8 ends the process when it gets none. What that
@@ -144,7 +154,11 @@ pub(crate) unsafe fn free(taken: &Taken, data: *mut c_void, len: usize) {
     if len > malloc::LARGEST_BLOCK {
         // SAFETY: the caller's word. `allocate` maps what is longer.
         unsafe { Mapping::of(len).give_back(data) };
-        is_unmapped(taken);
+        if KEEPS_A_MAPPING.get() {
+            KEEPS_A_MAPPING.set(false);
+        } else {
+            is_unmapped(taken);
+        }
     } else {
         // SAFETY: the caller's word. `allocate` has it from `malloc`.
         unsafe { libc::free(data) };
@@ -285,7 +299,7 @@ fn map(taken: &Taken, len: usize) -> *mut c_void {
     data
 }
 
-fn is_unmapped(taken: &Taken) {
+pub(crate) fn is_unmapped(taken: &Taken) {
     let mut own = taken.mappings();
     *own -= 1;
     if *own >= FEW {
