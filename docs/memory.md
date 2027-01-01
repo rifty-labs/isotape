@@ -836,9 +836,9 @@ toward the half second, but not toward the 50 milliseconds. Then it takes the ne
 has its turn to take some: it waits for that one too, within the same half second. V8 can try a few times for one piece.
 If the program has lost its turn between two of these tries, mostly because the room was filled again, the 50
 milliseconds begin anew within that half second. The room that it lets pass can be the last: if others fill all of it
-right after that and do not stop when told, the program can end as under "The gaps", though it had found room. Without
-this wait that would happen more often: a program would go on with a piece too small, a moment before a large one is
-free.
+right after that and do not leave it before the half second is over, the program can end as under "The gaps", though it
+had found room. Without this wait that would happen more often: a program would go on with a piece too small, a moment
+before a large one is free.
 
 Once it is told to stop, it gets no new half second for the next piece, only what it has not yet waited. That counts for
 its own `wallMs`. One that has compiled a WebAssembly module, or only checked one, can also wait so for faster code of
