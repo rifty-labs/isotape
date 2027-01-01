@@ -285,9 +285,7 @@ again](#when-memory-runs-out).
 - **To choose `maxRuns` for your machine by that sum in `'shared-process'`,** divide the memory you have for workers by
   `heapMiB + buffersMiB + 1.8 GiB`, and take one off. Give `maxProcesses` no more than that `maxRuns` + 1, or the sum
   grows with it. If less than 1 is left, the machine cannot hold even this sum. For programs you trust, choose `maxRuns`
-  then by what an honest one needs, as in the point before. In the default placement count the idle processes too, up to
-  `maxProcesses` together with the busy ones, and the [spare one](#processes-and-keepready): [what each place
-  costs](memory.md#how-do-i-choose-maxprocesses).
+  then by what an honest one needs, as in the point before.
 - **A program that [does not stop](#programs-that-do-not-stop) counts toward `maxRunsPerTenant` until it is gone,** but
   not toward `maxRuns`, or one tenant could keep all others waiting. The same goes for one that held 16 MiB or more at
   its end, [until that is free](memory.md#when-is-the-place-of-a-run-free-again): mostly some milliseconds, about half a
