@@ -1226,6 +1226,62 @@ fn a_smaller_budget_ends_no_more_than_one_worker_if_one_suffices() {
     fs::remove_file(program).unwrap();
 }
 
+/// The known gap in docs/memory.md, "Allow time for a resize" (#540): beside the common group the largest worker is not the first to
+/// end. The common group has most in total, so the largest in it ends, and the largest of all only after it. Ending the
+/// largest of all would have been enough. When that gap is closed, this test fails, and one that expects only the largest to end
+/// takes its place.
+#[test]
+#[ignore = "needs in-groups.sh"]
+fn a_smaller_budget_ends_one_in_the_common_group_before_a_larger_worker_beside_it() {
+    let name = "a_smaller_budget_ends_one_in_the_common_group_before_a_larger_worker_beside_it";
+    let Some(group) = inside() else {
+        let case = Case::new("common-first", 700);
+        // The two that always are, the common one, and one for a worker.
+        fs::write(case.group.join("cgroup.max.descendants"), "4").unwrap();
+        return case.run(name);
+    };
+    let program = takes("common-first");
+    // The reserve covers the service and what each worker has before it takes anything, so the outer group stays below its limit.
+    let reserve = 224;
+    let mut starter = Starter::with(&program, &["--groups", &reserve.to_string()]);
+    let mut workers = Vec::new();
+    for (number, mib) in (1..).zip([150, 100, 90]) {
+        let (mut worker, _) = start_and_hear(&mut starter, number);
+        hear(&mut worker);
+        tell(&mut worker, mib, "own");
+        hear(&mut worker);
+        workers.push(worker);
+    }
+    let common = group.join(WORKERS).join("common");
+    let own = group_of(workers[0].id);
+    assert!(own != common && own.parent() == Some(group.join(WORKERS).as_path()));
+    for worker in &workers[1..] {
+        assert_eq!(group_of(worker.id), common);
+    }
+    // 340 MiB and what each has before it takes anything. Without the 150 MiB worker 190 MiB and that are left, which is within the
+    // budget. Without the 100 MiB one 240 MiB and that, which is not.
+    let budget_mib = 225;
+    resize(&group, reserve + budget_mib);
+    for number in [2, 1] {
+        let line = starter.line();
+        let start = format!(r#"{{"ended":{number},"code":null,"signal":9,"memory":"#);
+        assert!(line.starts_with(&start), "worker {number}: {line}");
+    }
+    looks(&group, 3);
+    let alive: Vec<bool> = workers.iter().map(is_alive).collect();
+    assert_eq!(alive, [false, false, true]);
+    let events = read(group.join("memory.events"));
+    assert!(events.lines().any(|line| line == "oom_kill 0"), "{events}");
+    assert_eq!(budget(&group), budget_mib * MIB);
+    tell(&mut workers[2], 1, "own");
+    hear(&mut workers[2]);
+    let (mut next, _) = start_and_hear(&mut starter, 4);
+    hear(&mut next);
+    tell(&mut next, 1, "own");
+    hear(&mut next);
+    fs::remove_file(program).unwrap();
+}
+
 /// Then there is no worker that could end for it, and the next one must not take what is left.
 #[test]
 #[ignore = "needs in-groups.sh"]
