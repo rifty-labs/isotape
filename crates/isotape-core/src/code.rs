@@ -1934,6 +1934,8 @@ pub(crate) mod tests {
         ) {
             return;
         }
+        // The half second of the docs.
+        assert_eq!(LONGEST_WAIT, Duration::from_millis(500));
         reserved(START, RANGE_BYTES);
         let leaving = with_code(3, 1, 0, MARK / MIB);
         // It takes its turn while nobody is about to go, and keeps it.
@@ -1959,6 +1961,8 @@ pub(crate) mod tests {
         ) {
             return;
         }
+        // The 50 milliseconds of the docs.
+        assert_eq!(PATIENCE, Duration::from_millis(50));
         const PATIENCE_IN_LOOKS: usize = PATIENCE.as_millis() as usize + 1;
         // Later than the PATIENCE after the first look.
         const OWN_TURN: usize = PATIENCE_IN_LOOKS + 10;
