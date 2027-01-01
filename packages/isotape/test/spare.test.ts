@@ -1438,6 +1438,9 @@ test("two tenants who take turns with their environments cause one load for each
 });
 
 test("a tenant that comes while its environment is on its way to the spare process waits for the rest of that, and nothing is loaded ahead", time, async (t) => {
+  // Time stands still for the pool: it starts the spare process when the run of "a" is over, however long that takes,
+  // and not during it, as it would once that run had gone on for a second.
+  clock(t);
   const { pool, run } = open(t);
   // Larger than what a pipe takes at once.
   const { environment, from } = await prepared(pool, "globalThis.y = new Uint8Array(24 << 20).fill(7); globalThis.x = 24");
@@ -1456,6 +1459,9 @@ test("a tenant that comes while its environment is on its way to the spare proce
 });
 
 test("the spare process ends when the environment is released that is loaded there or on its way", time, async (t) => {
+  // Time stands still for the pool: it starts the spare process when the run of "a" is over, however long that takes,
+  // and not during it, as it would once that run had gone on for a second.
+  clock(t);
   for (const isThere of [false, true]) {
     const { pool, run } = open(t);
     const next = nextSpare(t);
