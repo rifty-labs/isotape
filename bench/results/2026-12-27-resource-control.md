@@ -51,8 +51,8 @@ before. Over all 180 turns it is +2.9 %, with a standard error of 1.2.
 ³ After 5 runs, with `keepReady: 'nothing'`, so without an isolate made ahead.
 
 ⁴ All 30 were of one tenant, with the same heap limit, and in the placement by default a tenant has one process. What
-each run counts of the heap of that process leaves room for 20 at a time, and the others start only when one of those
-ends. The figures are of that, not of 30 programs that compute at once.
+each run counts of the heap of that process leaves room for 20 at a time, and the others wait for room. The figures are
+of that, not of 30 programs that compute at once.
 
 No difference was found in: an empty program, the same function again, a prepared environment, a program of 20 modules,
 `JSON.parse` and `JSON.stringify` of a small and a large value, buffers of 4 KiB, shared bytes, large arrays, growing
