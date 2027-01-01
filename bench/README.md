@@ -299,6 +299,7 @@ cannot be checked against the right control.
 These are summaries, written by hand, and without those two files:
 
 - [isotape over bare V8 on macOS arm64](results/2026-12-25-macos-arm64-73a85e5c.md): the first valid measurement.
+  In format 4, so its comparisons from Node have no control of their own.
 - [Three scenarios over bare V8 on macOS arm64](results/2026-12-27-macos-arm64-71065586.md): an agent's turn and calls of
   a host function. Valid.
 - [What each protection costs](results/2026-12-26-price-of-protections.md): with one switched off at a time, on Linux

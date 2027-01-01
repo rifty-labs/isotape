@@ -27,7 +27,7 @@ does not refuse a busy machine. Why there is no valid one: [below](#no-valid-ove
 | --- | --- | --- | --- | --- |
 | One call of a host function, many one after another | 17.5 → 13.8 µs | **−21, −21, −21** ±1 to 2 | 53.8 → 40.8 µs | **−25, −24, −25** ±6 to 7 |
 | One buffer of 1 MiB, many made in a row | 16.4 → 7.1 µs | **−56, −56, −57** ±2 to 3 | 58.4 → 27.2 µs | **−52, −54, −52** ±7 to 10 |
-| A request of the service that takes it 5 ms, beside 30 programs that compute | not measured | | 25 → 10 ms | **−58, −62, −59** ±10 to 16 |
+| A request of the service that takes it 5 ms, beside 30 programs sent to compute, with room for 20 at a time ⁴ | not measured | | 25 → 10 ms | **−58, −62, −59** ±10 to 16 |
 | First run of an `Isotape` | 11.74 → 11.79 ms | +0.5, +0.3, +0.7 ±1 | 17.4 → 17.6 ms | +1.5, +1.2, +0.8 ±3 to 6 |
 | First run of a new tenant, no process ready | 5.30 → 5.34 ms | +0.9, +1.0, +1.2 ±1 | 11.5 → 11.7 ms | −0.6, +1.9, +0.5 ±6 to 7 |
 | The same, a process ready | 1.23 → 1.24 ms | +1.6, +0.7, −0.1 ±13 to 14 | 1.37 → 1.38 ms | +3.4, +0.4, +0.9 ±10 to 17 |
@@ -49,6 +49,10 @@ before. Over all 180 turns it is +2.9 %, with a standard error of 1.2.
 +6.9 % ±7 to 8. That is about 0.6 µs for each module.
 
 ³ After 5 runs, with `keepReady: 'nothing'`, so without an isolate made ahead.
+
+⁴ All 30 were of one tenant, with the same heap limit, and in the placement by default a tenant has one process. What
+each run counts of the heap of that process leaves room for 20 at a time, and the others start only when one of those
+ends. The figures are of that, not of 30 programs that compute at once.
 
 No difference was found in: an empty program, the same function again, a prepared environment, a program of 20 modules,
 `JSON.parse` and `JSON.stringify` of a small and a large value, buffers of 4 KiB, shared bytes, large arrays, growing
