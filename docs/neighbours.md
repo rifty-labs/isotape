@@ -230,6 +230,23 @@ programs are gone that had ended before it came, and then for a quarter of a sec
 about to free, or for an isolate made ahead that has to go. Then the process sends it back. After two such processes at
 most it gets one of its own.
 
+> ⚠️ **That bound does not hold today in these cases** ([#535](https://github.com/rifty-labs/isotape/issues/535)). No
+> other program goes on in the process then, and the run waits until what is in its way is gone:
+>
+> - A program that ended after the run came still has heap that the run needs.
+> - There is room in all, but no free piece that is large enough, or V8 has yet to close pages.
+> - While the run waits for such a piece or such pages, a program that was stopped and [does not
+>   stop](#for-a-program-that-does-not-stop) takes more heap.
+>
+> Mostly that is some milliseconds. The longest time for the memory of a program to come back that we have seen is
+> [about half a second](memory.md#when-is-the-place-of-a-run-free-again), measured for that and not for this wait.
+>
+> In the default placement it can be about 4 seconds, or somewhat more, after a program that does not stop, counted from
+> when its end is said. The thread of that program is given up sooner once it has worked for 0.9 seconds after the stop,
+> full collections of garbage not counted. We measured 3.97 to 4.01 seconds in 12 rounds of the second case, on one Linux
+> machine, with everything on one processor beside 7 busy programs, so take them as hints. In `'shared-process'` the
+> process of such a program takes no more runs at once, and the run goes to another one.
+
 Programs can hold more of the heap than isotape plans with, and stay within their `heapMiB`: with [large strings and
 arrays](memory.md#how-are-heaps-counted) they take twice that, and many times that with arrays that they have made
 shorter. So one program with the default `heapMiB` can take nearly all there is in a process. If a run finds no room

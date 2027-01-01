@@ -505,7 +505,9 @@ impl Claim {
     /// - while a [`Hold`] is there that is older;
     /// - for the isolates of runs that had ended before this one was accepted;
     /// - for V8 to close pages that nobody needs, if no program goes on that could have them instead;
-    /// - for those pages, and for isolates of runs that ended later, for [`FREED_WITHIN`] at most.
+    /// - for those pages, and for isolates of runs that ended later, for [`FREED_WITHIN`] at most while a program goes on. Once
+    ///   none does, it waits for such an isolate until it is gone, for its share and for a piece alike: see
+    ///   <https://github.com/rifty-labs/isotape/issues/535>.
     ///
     /// Beside others it also needs [a piece](Self::has_a_piece) for its largest object. For that alone it waits only
     /// for the isolates of runs that had ended before, and for the one that no run waits for.
@@ -4488,6 +4490,107 @@ pub(crate) mod tests {
         second.release();
         assert_eq!(begins(&run), Err(Refused::NoRoom));
         assert_eq!(counts::counts().waits_in_vain, 1);
+    }
+
+    /// docs/neighbours.md says so: what the last one that ended after the run came has of its share is waited for without a bound. In
+    /// tests a bound is over after 1 ms.
+    #[test]
+    fn a_run_waits_for_its_share_until_the_last_one_that_ended_after_it_came_is_gone() {
+        if !is_alone(
+            "heap::tests::a_run_waits_for_its_share_until_the_last_one_that_ended_after_it_came_is_gone",
+        ) {
+            return;
+        }
+        let (last, isolate) = running(1024 * MIB);
+        let left = SHARED_HEAP_BYTES - isolate.addresses;
+        assert!(isolate.hold(isolate.addresses + PIECE));
+        let run = accepted(left);
+        last.release();
+        waits_until_it_is_gone(run, isolate);
+    }
+
+    /// The same with its share, if only a piece is missing.
+    #[test]
+    fn a_run_waits_for_a_place_until_the_last_one_that_ended_after_it_came_is_gone() {
+        if !is_alone(
+            "heap::tests::a_run_waits_for_a_place_until_the_last_one_that_ended_after_it_came_is_gone",
+        ) {
+            return;
+        }
+        let (last, isolate) = running(64 * MIB);
+        leave_pieces_of(1000 * MIB);
+        let run = limited_to(1024 * MIB);
+        last.release();
+        waits_until_it_is_gone(run, isolate);
+    }
+
+    /// The same if its share is taken only while it sleeps, by a program that was stopped and goes on.
+    #[test]
+    fn a_run_whose_share_is_taken_while_it_sleeps_waits_until_that_one_is_gone() {
+        if !is_alone(
+            "heap::tests::a_run_whose_share_is_taken_while_it_sleeps_waits_until_that_one_is_gone",
+        ) {
+            return;
+        }
+        let (stopped, isolate) = running(1488 * MIB);
+        leave_pieces_of(1000 * MIB);
+        let run = limited_to(2000 * MIB);
+        isolate.account.stop();
+        stopped.release();
+        let needs = run.addresses;
+        sleeps_while(run, |sleeps| {
+            sleeps();
+            assert!(isolate.hold(isolate.addresses + PIECE));
+            assert!(lock().taken + needs > SHARED_HEAP_BYTES);
+            sleeps();
+            // Not because nobody has woken it.
+            wake();
+            sleeps();
+            drop(isolate);
+        });
+    }
+
+    fn waits_until_it_is_gone(run: Claim, isolate: Rc<Share>) {
+        sleeps_while(run, |sleeps| {
+            sleeps();
+            drop(isolate);
+        });
+    }
+
+    /// `acts` gets what checks that the run sleeps. After that it begins.
+    ///
+    /// On code that is right, this cannot fail for want of time: a run without a bound sleeps for as long as it takes. If the
+    /// bound came back, a machine fast enough to yield 100 000 times within 1 ms would let this pass all the same.
+    fn sleeps_while(run: Claim, acts: impl FnOnce(&dyn Fn())) {
+        let (looks, is_over) = (AtomicUsize::new(0), AtomicBool::new(false));
+        let look = || {
+            looks.fetch_add(1, Ordering::Relaxed);
+            is_over.load(Ordering::Relaxed)
+        };
+        /// Or the run would wait for ever if the test fails.
+        struct Cancel<'a>(&'a AtomicBool);
+        impl Drop for Cancel<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+                wake();
+            }
+        }
+        thread::scope(|threads| {
+            let _cancel = Cancel(&is_over);
+            let waits = threads.spawn(|| run.take(&Arc::default(), look, || ()).map(drop));
+            while looks.load(Ordering::Relaxed) < 2 {
+                thread::yield_now();
+            }
+            acts(&|| {
+                for _ in 0..100_000 {
+                    thread::yield_now();
+                }
+                drop(lock());
+                assert!(!waits.is_finished(), "it waits no more");
+            });
+            assert_eq!(waits.join().unwrap(), Ok(()));
+        });
+        assert_eq!(counts::counts().waits_in_vain, 0);
     }
 
     /// Else a run would be sent away for what a program took after it had come.

@@ -153,6 +153,11 @@ for that program. The worker begins each run whose share is free and that finds 
 - If there is room, but no free piece of the 4 GiB is as large as the run's `heapMiB`, or 1 GiB if that is less, and 256 KiB more, the run
   ends as "no room" at once. It waits for that only while the isolate made ahead is on its way out, 250 ms at most, and for the isolates of runs that had ended before, as above. Once no other isolate of a run is
   there it begins all the same.
+- ⚠️ The 250 ms do not hold today if no program goes on and the isolate of a run that ended later is in the way: it has the
+  share of the run, or no free piece is large enough, or a thread that did not stop takes more while the run waits. Then the
+  run waits until that is gone: mostly some milliseconds, and after a program that does not stop about 4 seconds from its
+  `ended` on, or somewhat more. Among strangers the process of such a program is `leaving` at once
+  ([#535](https://github.com/rifty-labs/isotape/issues/535)).
 
 Once a run was read, no program there gets more than its share if that is in the way of the run. The service gives the run to
 another process, see [there](neighbours.md#for-room-in-the-heaps-because-of-a-program-that-goes-on). As long as a run goes on that was there then, later runs go to the one that said "no room" only if there is no other, but they do
