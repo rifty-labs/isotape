@@ -567,7 +567,11 @@ impl Claim {
             }
             let one_goes = heap.has_ended(|turn| turn <= self.turn);
             let mut at_most = None;
-            if is_open && !one_goes && heap.has_running() {
+            // Isolates of runs that ended later hold the share too, if the last program said its end after the run came or while
+            // it waited. They have the bound as well, or it would be lost then. Without a program beside it, the run still waits
+            // for pages and for a piece without one: nobody else can have those.
+            let ended_later = !has_share && heap.has_ended(|_| true);
+            if is_open && !one_goes && (heap.has_running() || ended_later) {
                 // What programs have beyond their shares they may keep, and so with the places they have. So nothing can come of a
                 // wait. V8 may be closing pages that it had taken out of its store before: that is rare, and not waited for.
                 let in_vain = if has_share {
