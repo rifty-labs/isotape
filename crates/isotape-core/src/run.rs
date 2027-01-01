@@ -1915,6 +1915,135 @@ pub(crate) mod tests {
         assert!(again < notes / 10, "{again} after {notes}");
     }
 
+    /// How far ended programs had filled V8's list of imports when nothing began any more. The list may grow once more after the
+    /// last program that began, by the most that [`MAX_IMPORTS`](crate::wasm::MAX_IMPORTS) allows each that runs with it. `wasm.rs` holds at compile
+    /// time that this and [`malloc::MOST_NOTES_LEFT`] before fit into [`malloc::NOTES_THAT_FIT`]: 8,388,608 notes, so 128 MiB.
+    #[cfg(feature = "ptrcomp")]
+    struct List {
+        /// Notes that ended programs had left when the last program began that did, counted one by one.
+        before_the_last: usize,
+        /// All that they had left at the end.
+        notes: usize,
+        /// What ended programs had left at the end, as the sample has seen it.
+        left: usize,
+    }
+
+    /// From 40 instances, each with as many imports as one can have, and with functions of numbers of parameters that no program
+    /// before has had.
+    #[cfg(feature = "ptrcomp")]
+    const FRESH: usize = 60_000;
+
+    /// Runs one program after another, each leaving [`FRESH`] notes that are new to the process, until one does not begin. After
+    /// each, `seen` gets all notes left by then and what the sample has seen of all that ended programs have left, and says what the
+    /// sample should have seen instead.
+    #[cfg(feature = "ptrcomp")]
+    fn fill_the_list_of_imports(seen: impl Fn(usize, usize) -> usize) -> List {
+        struct Outcomes(mpsc::Sender<u8>);
+        impl Outlet for Outcomes {
+            fn call(&self, _: u32, _: &mut Vec<u8>) {}
+            fn leaving(&self, _: Lost) {}
+            fn worn_out(&self, _: u32) {}
+            fn ended(&self, body: Vec<u8>) {
+                self.0.send(body[0]).unwrap();
+            }
+            fn broken(&self, violation: Violation) -> ! {
+                panic!("{violation}")
+            }
+        }
+        // Far more than it takes to fill all the room there is, if each note left one byte.
+        let most_runs = malloc::NOTES_THAT_FIT / FRESH + 1;
+        let mut notes: usize = 0;
+        for runs in 0..most_runs {
+            let left_before = malloc::left();
+            let first = runs * 40;
+            let code = format!(
+                "{MODULES}
+                 const module = new WebAssembly.Module(withImports(1500, 1500, 8));
+                 const names = Array.from({{ length: {first} + 40 }}, (_, i) => 'a' + i);
+                 // From {first} + 40 parameters down to {first} + 1.
+                 const all = Array.from({{ length: 40 }}, (_, i) => new Function(...names.slice(i), ''));
+                 let count = 0;
+                 const next = () => all[Math.floor(count++ / 1500)];
+                 const from = {{ '': {{ get 0() {{ return next(); }}, get ''() {{ return next(); }} }} }};
+                 for (const _ of all) new WebAssembly.Instance(module, from);
+                 export default true;"
+            );
+            let (ends, ended) = mpsc::channel();
+            start(Program::new(&*code), Outcomes(ends)).unwrap();
+            match ended.iter().collect::<Vec<_>>()[..] {
+                [OK] => {}
+                [NOT_BEGUN] => {
+                    return List {
+                        before_the_last: notes.saturating_sub(FRESH),
+                        notes,
+                        left: left_before,
+                    };
+                }
+                ref other => panic!("run {runs} ended with {other:?}"),
+            }
+            notes += FRESH;
+            let left = malloc::left();
+            let sees = seen(notes, left);
+            malloc::pretend_gone(left.saturating_sub(sees));
+            malloc::pretend_left(sees.saturating_sub(left));
+        }
+        panic!("{notes} notes, and programs still begin");
+    }
+
+    /// The sample of `malloc` sees some 120 bytes for each note with its places in the table, and the floor is [`malloc::NOTE`]. So
+    /// nothing begins any more well before ended programs have left as many as they may: `docs/neighbours.md` says before 70 percent,
+    /// for programs such as these.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn the_list_of_imports_stays_in_its_room_with_what_the_sample_sees() {
+        if !is_alone("run::tests::the_list_of_imports_stays_in_its_room_with_what_the_sample_sees")
+        {
+            return;
+        }
+        let list = fill_the_list_of_imports(|_, left| left);
+        report(&list);
+        assert!(
+            list.notes < malloc::MOST_NOTES_LEFT / 10 * 7,
+            "{} notes when nothing began any more",
+            list.notes
+        );
+    }
+
+    /// The bound stands on the sample, not on a count of notes, and the sample can see less than there is. Here it sees 79 bytes for
+    /// each note, one less than [`malloc::NOTE`], and the list goes past its room: `docs/neighbours.md` says so, see
+    /// <https://github.com/rifty-labs/isotape/issues/549>. Only what the sample has seen is set, V8 and the notes are real. When the
+    /// notes are counted, this fails, and the warning has to go.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn the_list_of_imports_goes_past_its_room_when_the_sample_sees_less() {
+        if !is_alone("run::tests::the_list_of_imports_goes_past_its_room_when_the_sample_sees_less")
+        {
+            return;
+        }
+        let list = fill_the_list_of_imports(|notes, _| (malloc::NOTE - 1) * notes);
+        report(&list);
+        assert!(
+            list.before_the_last > malloc::MOST_NOTES_LEFT,
+            "{} notes before the last program that began, {} bytes left as sampled at the end",
+            list.before_the_last,
+            list.left
+        );
+    }
+
+    #[cfg(feature = "ptrcomp")]
+    fn report(list: &List) {
+        let List {
+            before_the_last,
+            notes,
+            left,
+        } = list;
+        eprintln!(
+            "{before_the_last} notes before the last program that began, of {} at most; {notes} at the end, {} bytes for each as sampled",
+            malloc::MOST_NOTES_LEFT,
+            left / notes.max(&1)
+        );
+    }
+
     /// The system lends their pages, so they are no working memory of the program, also when it writes to all of
     /// them. A copy it makes stands in one account, that of its `ArrayBuffer`s.
     #[test]
