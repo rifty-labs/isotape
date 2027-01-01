@@ -1914,6 +1914,175 @@ pub(crate) mod tests {
         assert_eq!((takes(), WAITS.get()), (Some(slot), 1));
     }
 
+    /// The [`PATIENCE`] is over at this look after the one at which it began, or before: there is a millisecond at least between two looks,
+    /// except that the first two of a wait come at once. A slow machine makes them fewer.
+    const PATIENCE_IN_LOOKS: usize = PATIENCE.as_millis() as usize + 1;
+
+    /// What happens at each look of this thread whether it has its turn, with the number of that look, from 1 on.
+    fn at_every_look_counted(happens: impl Fn(usize) + 'static) {
+        fn next(looks: usize, happens: std::rc::Rc<dyn Fn(usize)>) {
+            ONCE_IT_TAKES_ITS_TURN.set(Some(Box::new(move || {
+                happens(looks);
+                next(looks + 1, happens);
+            })));
+        }
+        next(1, std::rc::Rc::new(happens));
+    }
+
+    /// A little more than half of the room is taken, one program is about to go, and another one has the turn and keeps it. The docs say
+    /// that the waiter waits for that one within its half second also if there is enough. It waits all of it and no longer, and goes on
+    /// without the turn.
+    #[test]
+    fn whoever_has_room_waits_for_the_turn_of_another_as_long_as_it_has_time() {
+        if !is_alone(
+            "code::tests::whoever_has_room_waits_for_the_turn_of_another_as_long_as_it_has_time",
+        ) {
+            return;
+        }
+        // The half second of the docs.
+        assert_eq!(LONGEST_WAIT, Duration::from_millis(500));
+        const MOST: usize = LONGEST_WAIT.as_millis() as usize + 2;
+        // And the half of the room.
+        assert_eq!(ENOUGH_FOR_ALL, RANGE_BYTES / 2);
+        reserved(START, RANGE_BYTES);
+        let leaving = with_code(3, 1, 0, 1);
+        code_of(&leaving).set(ENOUGH_FOR_ALL + PIECE);
+        // It takes its turn while nobody is about to go, and keeps it.
+        assert!(wait_for_room(1, &Cell::new(LONGEST_WAIT)));
+        it_has_just_begun();
+        goes_soon(&leaving);
+        at_every_look_counted(|look| assert!(look <= MOST, "it waits longer than it has time"));
+        let left = Cell::new(LONGEST_WAIT);
+        assert!(!wait_for_room(2, &left));
+        ONCE_IT_TAKES_ITS_TURN.take();
+        assert_eq!(open(), ENOUGH_FOR_ALL + PIECE);
+        assert_eq!(
+            (left.get(), takes(), WAITS.get()),
+            (Duration::ZERO, Some(1), 1)
+        );
+    }
+
+    /// The docs say that the [`PATIENCE`] for those that are about to go begins when the waiter has its turn and there is room, not before.
+    /// First there is room and another one has the turn, for longer than the half second of the docs: the waiter has more time here, and
+    /// nothing but that may end its wait. Then it has its turn and there is no room, and then there is some.
+    #[test]
+    fn whoever_has_room_lets_it_pass_from_its_own_turn_on_and_not_longer_than_its_patience() {
+        if !is_alone(
+            "code::tests::whoever_has_room_lets_it_pass_from_its_own_turn_on_and_not_longer_than_its_patience",
+        ) {
+            return;
+        }
+        // The 50 milliseconds of the docs.
+        assert_eq!(PATIENCE, Duration::from_millis(50));
+        // Later than the half second after the first look.
+        const OWN_TURN: usize = LONGEST_WAIT.as_millis() as usize + 10;
+        // Later than the PATIENCE after that.
+        const ROOM_TOO: usize = OWN_TURN + PATIENCE_IN_LOOKS + 10;
+        reserved(START, RANGE_BYTES);
+        let leaving = with_code(3, 1, 0, MARK / MIB);
+        assert!(wait_for_room(1, &Cell::new(LONGEST_WAIT)));
+        it_has_just_begun();
+        goes_soon(&leaving);
+        let looks = std::rc::Rc::new(Cell::new(0));
+        at_every_look_counted({
+            let looks = looks.clone();
+            move |look| {
+                assert!(
+                    look <= ROOM_TOO + PATIENCE_IN_LOOKS,
+                    "it lets the room pass again and again"
+                );
+                looks.set(look);
+                if look == OWN_TURN {
+                    has_taken(1);
+                    code_of(&leaving).set(MARK + PIECE);
+                }
+                if look == ROOM_TOO {
+                    code_of(&leaving).set(MARK);
+                }
+            }
+        });
+        // However long the test takes.
+        let hours = Duration::from_secs(10_000);
+        let left = Cell::new(hours);
+        assert!(wait_for_room(2, &left));
+        ONCE_IT_TAKES_ITS_TURN.take();
+        // All of its time was there for the turn of another, not a part of it.
+        assert!(left.get() > hours / 2);
+        let looks = looks.get();
+        // It let the room pass at the look at which it had both first.
+        assert!(
+            looks > ROOM_TOO,
+            "it had its turn and room first at look {ROOM_TOO} and went on at look {looks}"
+        );
+        assert_eq!((takes(), WAITS.get()), (Some(2), 1));
+    }
+
+    /// The docs say that a waiter whose [`PATIENCE`] is over waits for the turn of another too, and then takes the next room there is. And
+    /// that the [`PATIENCE`] begins anew if it has lost its turn between two tries of V8, within the time it has left.
+    #[test]
+    fn whoever_has_let_room_pass_waits_for_a_turn_too_and_lets_it_pass_anew_at_the_next_try() {
+        if !is_alone(
+            "code::tests::whoever_has_let_room_pass_waits_for_a_turn_too_and_lets_it_pass_anew_at_the_next_try",
+        ) {
+            return;
+        }
+        // Later than the PATIENCE after the first look.
+        const TURN_ENDS: usize = PATIENCE_IN_LOOKS + 10;
+        reserved(START, RANGE_BYTES);
+        let leaving = with_code(3, 1, 0, MARK / MIB);
+        goes_soon(&leaving);
+        let looks = std::rc::Rc::new(Cell::new(0));
+        // It had its turn and room at the first look, and let it pass. So another one can have the turn.
+        at_every_look_counted({
+            let looks = looks.clone();
+            move |look| {
+                assert!(look <= TURN_ENDS, "its patience did not go on meanwhile");
+                looks.set(look);
+                if look == 2 {
+                    assert!(wait_for_room(1, &Cell::new(Duration::ZERO)));
+                    it_has_just_begun();
+                }
+                if look == TURN_ENDS {
+                    has_taken(1);
+                }
+            }
+        });
+        let hours = Duration::from_secs(10_000);
+        assert!(wait_for_room(2, &Cell::new(hours)));
+        assert_eq!((looks.get(), takes()), (TURN_ENDS, Some(2)));
+        // V8 tries again, and the room was filled. At the second look there is some.
+        let tries_again = |left: Duration, most: usize| {
+            code_of(&leaving).set(MARK + PIECE);
+            at_every_look_counted({
+                let (looks, leaving) = (looks.clone(), leaving.clone());
+                move |look| {
+                    assert!(look <= most, "it lets the room pass for too long");
+                    looks.set(look);
+                    if look == 2 {
+                        code_of(&leaving).set(MARK);
+                    }
+                }
+            });
+            assert!(wait_for_room(2, &Cell::new(left)));
+            ONCE_IT_TAKES_ITS_TURN.take();
+            assert_eq!(takes(), Some(2));
+            looks.get()
+        };
+        assert!(tries_again(hours, 2 + PATIENCE_IN_LOOKS) > 2);
+        // With less time than the PATIENCE it has no more than that.
+        tries_again(Duration::from_millis(10), 10 + 2);
+        // The room that it lets pass can be the last: others fill it right after the first look.
+        has_taken(2);
+        at_every_look_counted(move |look| {
+            if look == 2 {
+                code_of(&leaving).set(MARK + PIECE);
+            }
+        });
+        assert!(!wait_for_room(2, &Cell::new(Duration::from_millis(10))));
+        ONCE_IT_TAKES_ITS_TURN.take();
+        assert_eq!(takes(), None);
+    }
+
     /// It was told to stop for the others, and has not come to its end yet. It has no more time for that than when it goes.
     #[test]
     fn whoever_was_told_to_stop_for_the_others_is_about_to_go() {
