@@ -1401,7 +1401,7 @@ it, or other programs fill the machine, Linux chooses which process to end as it
   Earlier peaks in open files, the service's allocator and the machine's file cache no longer affect the combined limit.
 - **When one worker takes nearly everything.** Its [own limit](#how-much-may-a-worker-process-have) can end it first.
 - **When the outer limit falls.** isotape may end the largest worker to fit the new budget. ⚠️ Not always the
-  largest, and sometimes more than one, if some workers share the group `common`: see
+  largest, and sometimes more than needed, if some workers share the group `common`: see
   [Allow time for a resize](#what-else-is-there-to-know) ([#540](https://github.com/rifty-labs/isotape/issues/540)).
   Before Linux 6.16, lowering a limit while a process reads files can also end it while Linux waits for the files to arrive
   ([#439](https://github.com/rifty-labs/isotape/issues/439)). Service growth alone no longer lowers the limit.
@@ -1555,12 +1555,12 @@ toward worker usage here. Shared memory and the kernel's records of the workers'
 - **Allow time for a resize.** If the workers already exceed a reduced budget, isotape ends the largest
   first and waits for its memory to return before lowering the combined limit. A sudden reduction can
   also fill the outer group before isotape sees the change.
-  ⚠️ **Not always the largest first:** some workers can share the group `common` while others have their own.
+  ⚠️ **Not always the largest first:** some workers can share the group `common`.
   A worker that [got no group of its own](#how-do-you-know-and-what-can-you-change) is in `common`. If those in
   `common` together have more than any worker with its own group, isotape first ends the one there with the most
   memory of its own, not counting shared bytes. It goes on so until the rest fit or a worker with its own group
-  has most. So more workers can end than needed, and each costs its tenant the runs in it: in our test two
-  tenants instead of one ([#540](https://github.com/rifty-labs/isotape/issues/540)).
+  has most. So more workers can end than needed, in our test two instead of one. All runs in them are lost
+  ([#540](https://github.com/rifty-labs/isotape/issues/540)).
 
 ### Whose runs are lost then, on Linux?
 
