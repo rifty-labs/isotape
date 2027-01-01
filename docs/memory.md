@@ -1558,8 +1558,8 @@ toward worker usage here. Shared memory and the kernel's records of the workers'
   ⚠️ **Not always the largest first:** some workers can share the group `common`.
   A worker that [got no group of its own](#how-do-you-know-and-what-can-you-change) is in `common`. If those in
   `common` together have more than any worker with its own group, isotape first ends the one there with the most
-  memory of its own, not counting shared bytes. It goes on so until the rest fit or a worker with its own group
-  has most. So more workers can end than needed, in our test two instead of one. All runs in them are lost
+  memory of its own, not counting shared bytes.
+  So more workers can end than needed, in our test two instead of one. All runs in them are lost
   ([#540](https://github.com/rifty-labs/isotape/issues/540)).
 
 ### Whose runs are lost then, on Linux?
