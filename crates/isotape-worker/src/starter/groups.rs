@@ -259,7 +259,7 @@ impl WorkerGroups {
         self.most = limits.most;
         let mut done = Ok(());
         // What those have that have little, with files, as long as much is left. That is one call for each and not two, and there may be
-        // hundreds. What of it is files shows in the sum, and they have no more of them than there is room for.
+        // hundreds. What of it is files shows in the sum, sooner or later, and they have no more of them than there is room for.
         let is_room = limits.is_room(have.bytes);
         let (mut of_small, mut of_large, mut of_files) = (0, 0, 0);
         let mut files = have.files;
@@ -293,12 +293,12 @@ impl WorkerGroups {
         }
         // Linux sums up the group of all later than those of each: just after a worker has read a file the sum can lack it (#530). What
         // the groups of this starter show of files beyond the sum is no memory of workers either.
-        let late = of_files.saturating_sub(have.files);
         let mut have_bytes = have.bytes;
-        if late > 0 {
-            // Or the worker has read it since the look at all, and then it is not in that number: the larger of two has it.
-            let since = self.layout.have.all()?.saturating_sub(have.files);
-            have_bytes = have_bytes.max(since).saturating_sub(late);
+        if of_files > have.files {
+            match self.layout.have.all() {
+                Ok(since) => have_bytes = beside_files(&have, since, of_large, of_files),
+                Err(error) => done = done.and(Err(error)),
+            }
         }
         self.is_too_much = limits.for_all < have_bytes;
         // The rest is in the common group, or belongs to other starters.
@@ -406,6 +406,17 @@ impl WorkerGroups {
     pub fn leave(self) {
         drop(self.keeper);
     }
+}
+
+/// What all workers have beside files. `first` is from before the looks at the groups of this starter, and `since`, all that the
+/// workers have, from after them. `of_groups` is what those groups have beside files, and `files` what they show of them.
+///
+/// A worker may have read a file after the first look: then only `since` has it. What else has come or gone meanwhile makes the
+/// result no more than by the first look, and no less than `of_groups`, unless the first look is lower still.
+fn beside_files(first: &Kept, since: u64, of_groups: u64, files: u64) -> u64 {
+    let late = files.saturating_sub(first.files);
+    let larger = first.bytes.max(since.saturating_sub(first.files));
+    larger.saturating_sub(late).max(of_groups).min(first.bytes)
 }
 
 /// What was read at one look.
@@ -1568,8 +1579,10 @@ mod tests {
     /// Linux 7.0, in which the sum of all showed nothing yet of the third (#530).
     struct Look {
         name: &'static str,
-        /// What all have when the starter looks at all, and when it looks at each.
-        all: [u64; 2],
+        /// What all have when the starter looks at all.
+        all: u64,
+        /// The same when it has looked at each. None if that cannot be read.
+        since: Option<u64>,
         /// What the sum shows of files.
         files: u64,
         /// What the third has, with its file.
@@ -1581,6 +1594,8 @@ mod tests {
     const FILE: u64 = 16 << 20;
     const ALL: u64 = 518_504_448;
     const THIRD: u64 = 22_671_360;
+    /// What the common group has in some of the looks. This starter sees it only in the number of all.
+    const OTHERS: u64 = 100 << 20;
 
     impl Look {
         /// Whether there is too much, and what was written as the limit of all and of the third.
@@ -1603,7 +1618,7 @@ mod tests {
                 ("isotape-service/memory.max", String::new()),
                 ("isotape-workers/memory.max", String::new()),
                 ("isotape-workers/common/cgroup.procs", String::new()),
-                ("isotape-workers/memory.current", self.all[0].to_string()),
+                ("isotape-workers/memory.current", self.all.to_string()),
                 ("isotape-workers/memory.stat", stat(492_945_408, self.files)),
             ] {
                 fs::write(root.join(file), text).unwrap();
@@ -1647,8 +1662,9 @@ mod tests {
                 for_all: None,
             };
             let now = groups.layout.read().unwrap();
-            fs::write(workers.join("memory.current"), self.all[1].to_string()).unwrap();
-            groups.bound_by(now).unwrap();
+            let since = self.since.map_or(String::new(), |all| all.to_string());
+            fs::write(workers.join("memory.current"), since).unwrap();
+            assert_eq!(groups.bound_by(now).is_ok(), self.since.is_some());
             let written = ["memory.max", "worker-3/memory.max"]
                 .map(|file| fs::read_to_string(workers.join(file)).unwrap());
             fs::remove_dir_all(root).unwrap();
@@ -1660,61 +1676,134 @@ mod tests {
     #[test]
     fn files_that_only_the_group_of_a_worker_shows_yet_are_no_memory_of_workers() {
         let budget = ALL - FILE + (12 << 20);
+        // The sum shows nothing of the file yet, or half.
+        for (name, files) in [("late", 0), ("half-late", FILE / 2)] {
+            let (is_too_much, written) = Look {
+                name,
+                all: ALL,
+                since: Some(ALL),
+                files,
+                third: THIRD,
+                budget,
+            }
+            .take();
+            assert!(!is_too_much, "{name}: no worker has to end");
+            // The third may have half of the 12 MiB that are left, rounded down.
+            assert_eq!(written, [budget.to_string(), "10701600".into()], "{name}");
+        }
+    }
+
+    /// The starter does not know what that is. By the first number alone all fit, and then none has to end.
+    #[test]
+    fn what_comes_after_the_look_at_each_ends_no_worker() {
+        let budget = ALL + (12 << 20);
         let (is_too_much, written) = Look {
-            name: "late",
-            all: [ALL; 2],
+            name: "more-since",
+            all: ALL,
+            since: Some(ALL + (30 << 20)),
             files: 0,
             third: THIRD,
             budget,
         }
         .take();
         assert!(!is_too_much, "no worker has to end");
-        // The third may have half of the 12 MiB that are left, rounded down.
-        assert_eq!(written, [budget.to_string(), "10701600".into()]);
+        // As if nothing had come.
+        assert_eq!(written, [budget.to_string(), "10930976".into()]);
     }
 
-    /// In each the workers have 4 MiB too much beside files, and the limit of all has to wait until one has ended.
+    /// In each the workers have 4 MiB too much, and the limit of all has to wait until one has ended.
     #[test]
     fn files_hide_no_memory_that_is_too_much() {
-        let budget = ALL - FILE - (4 << 20);
-        let (all, third) = ([ALL; 2], THIRD);
-        for look in [
-            Look {
-                name: "in-both",
-                all,
-                files: FILE,
-                third,
-                budget,
-            },
+        let too_little = |has: u64| has - (4 << 20);
+        let with_others = ALL + OTHERS;
+        for (name, all, since, files, third, budget) in [
+            (
+                "in-both",
+                with_others,
+                Some(with_others),
+                FILE,
+                THIRD,
+                too_little(with_others - FILE),
+            ),
             // The third reads its file between the look at all and the one at its group.
-            Look {
-                name: "read-since",
-                all: [ALL - FILE, ALL],
-                files: 0,
-                third,
-                budget,
-            },
+            (
+                "read-since",
+                with_others - FILE,
+                Some(with_others),
+                0,
+                THIRD,
+                too_little(with_others - FILE),
+            ),
             // The kernel takes it back right after that look, before the second one at all.
-            Look {
-                name: "given-back",
-                all: [ALL, ALL - FILE],
-                files: 0,
+            (
+                "given-back",
+                with_others,
+                Some(with_others - FILE),
+                0,
+                THIRD,
+                too_little(with_others - FILE),
+            ),
+            // Both. Neither number of all has the file, but the groups of the three alone have too much.
+            (
+                "came-and-went",
+                ALL - FILE,
+                Some(ALL - FILE),
+                0,
+                THIRD,
+                too_little(ALL - FILE),
+            ),
+            // A group that shows no less of files than it has is behind itself. Nobody knows how much of it is files.
+            ("behind", ALL, Some(ALL), 0, FILE, too_little(ALL)),
+            // Without the second look the first number counts as it is.
+            ("unreadable", ALL, None, 0, THIRD, too_little(ALL)),
+        ] {
+            let (is_too_much, [for_all, _]) = Look {
+                name,
+                all,
+                since,
+                files,
                 third,
                 budget,
-            },
-            // A group that shows no less of files than it has is behind itself. Nobody knows how much of it is files.
-            Look {
-                name: "behind",
-                all,
-                files: 0,
-                third: FILE,
-                budget: ALL - (4 << 20),
-            },
-        ] {
-            let name = look.name;
-            let (is_too_much, [for_all, _]) = look.take();
+            }
+            .take();
             assert!(is_too_much, "{name}");
             assert_eq!(for_all, "", "{name}");
         }
+    }
+
+    /// Whatever comes and goes between the looks, and also where the numbers do not fit each other.
+    #[test]
+    fn files_take_no_more_off_than_the_groups_have_and_add_nothing() {
+        let sizes = [0, 1, 16, 100, 240, 500, 512, 528, 800].map(|mib: u64| mib << 20);
+        let (mut less, mut fits_now) = (0, 0);
+        for bytes in sizes {
+            for files_of_sum in sizes {
+                let first = Kept {
+                    bytes,
+                    names: 0,
+                    files: files_of_sum,
+                };
+                for since in sizes {
+                    for of_groups in sizes {
+                        for files in sizes {
+                            let has = beside_files(&first, since, of_groups, files);
+                            let of = [bytes, files_of_sum, since, of_groups, files];
+                            assert!(has <= bytes, "more than by the first look: {of:?}");
+                            assert!(has >= of_groups.min(bytes), "less than the groups: {of:?}");
+                            less += u32::from(has < bytes);
+                            for budget in sizes {
+                                let limits = Limits::new(budget + (256 << 20), Some(256), bytes);
+                                let is_too_much = limits.for_all < has;
+                                // That is what the first look alone says.
+                                assert!(!is_too_much || limits.is_too_much, "{of:?}");
+                                fits_now += u32::from(limits.is_too_much && !is_too_much);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Else the looks above would show nothing.
+        assert!(less > 1000 && fits_now > 1000, "{less} {fits_now}");
     }
 }

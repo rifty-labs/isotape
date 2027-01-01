@@ -554,9 +554,12 @@ the group of the service, such as a systemd unit or a container
   A small worker (no larger than the gap) gets its limit rounded down in steps of a sixteenth of the gap.
 - *Worker usage.* Subtract reclaimable cached files from `memory.current` using `memory.stat`. Linux can update
   `memory.stat` of `isotape-workers` later than that of a worker's group, so just after a read the file can be missing
-  there. If the starter's own worker groups show more files together, it subtracts that larger amount for all workers. A worker
-  may have read the file only after the starter read `memory.current` for all, so it then reads that once more and takes the
-  larger value. Files in `common` and those of other starters' workers show only in `isotape-workers`. Shared memory,
+  there. The starter therefore adds up the files of those of its own worker groups for which it reads `memory.stat`. If that is more than
+  `isotape-workers` shows, it subtracts that for all workers instead. A worker may have read the file only after the starter read
+  `memory.current` for all, so the starter then reads that once more and takes the larger value. The result is never more than
+  the first reading gives, and, unless that is lower still, never less than those groups have beside files. A group that shows
+  no less of files than it has adds none. Files in `common` and those of other starters' workers show only in
+  `isotape-workers`. Shared memory,
   file names and memory given back with `MADV_FREE` then written again count as taken. When more than twice
   the gap remains, a small worker needs only one read. Any part of that reading that might be files counts
   against its room to grow. The workers' group includes workers of other starters and those in `common`.
