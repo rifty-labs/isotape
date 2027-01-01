@@ -21,6 +21,7 @@ import { Setup } from "../src/setup.ts";
 import { Starter } from "../src/starter.ts";
 import { numberOf } from "../src/tenant-number.ts";
 import { attacker, starterOf } from "./attackers.ts";
+import { left } from "./garbage.ts";
 import { watchSteps } from "./holds.ts";
 import { starters, until } from "./processes.ts";
 import { watchStarts } from "./starts.ts";
@@ -380,6 +381,28 @@ for (const maxProcesses of [64, 1]) {
     assert.equal(again!.process.isForOne, maxProcesses === 1);
   });
 }
+
+test("a run that found no room keeps nothing of that process once it is gone", time, async (t) => {
+  const pool = new Pool(readPoolOptions({ placement: "shared-process" }), starterOf("no room, and nobody else there"));
+  t.after(async () => {
+    const closed = pool.close(true);
+    for (const process of pool.state.processes) process.end();
+    await closed;
+  });
+  const asked = async () => {
+    const first = pool.run(request({ tenant: "a", limits: { wallMs: 100_000 } }));
+    const [process] = pool.state.processes;
+    void pool.run(request({ tenant: "b", limits: { wallMs: 100_000 } }));
+    await first;
+    await until(() => pool.state.processes.size === 2);
+    process!.end();
+    await until(() => pool.state.processes.size === 1);
+    return new WeakRef(process!);
+  };
+  assert.equal(await left([await asked()]), 0);
+  // And that run still goes on.
+  assert.equal([...pool.state.runs].length, 1);
+});
 
 test("what a run waited in its process is a part of what it waited", time, async (t) => {
   const result = await open(t, "waited")();
