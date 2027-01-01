@@ -552,7 +552,9 @@ the group of the service, such as a systemd unit or a container
   combined limit, one thirty-second of the outer size clamped to 16 through 256 MiB. If the gap would leave
   less than half the remaining room for this worker, allow half instead. Always allow what it already has.
   A small worker (no larger than the gap) gets its limit rounded down in steps of a sixteenth of the gap.
-- *Worker usage.* Subtract reclaimable cached files from `memory.current` using `memory.stat`. Shared memory,
+- *Worker usage.* Subtract reclaimable cached files from `memory.current` using `memory.stat`. For all workers
+  together, take the larger amount of files from `isotape-workers` and from the starter's own worker groups: Linux
+  sums the outer group later, and just after a read it can lack the file. Shared memory,
   file names and memory given back with `MADV_FREE` then written again count as taken. When more than twice
   the gap remains, a small worker needs only one read. Any part of that reading that might be files counts
   against its room to grow. The workers' group includes workers of other starters and those in `common`.

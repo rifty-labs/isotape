@@ -250,14 +250,13 @@ impl WorkerGroups {
     pub fn bound(&mut self) -> io::Result<()> {
         self.is_too_much = false;
         let Now { have, limits } = self.layout.read()?;
-        self.is_too_much = limits.is_too_much;
         self.at_floor = limits.at_floor;
         self.most = limits.most;
         let mut done = Ok(());
         // What those have that have little, with files, as long as much is left. That is one call for each and not two, and there may be
         // hundreds. What of it is files shows in the sum, and they have no more of them than there is room for.
         let is_room = limits.is_room(have.bytes);
-        let (mut of_small, mut of_large) = (0, 0);
+        let (mut of_small, mut of_large, mut of_files) = (0, 0, 0);
         let mut files = have.files;
         for group in self.of.values_mut() {
             let had = match group.has.all() {
@@ -270,6 +269,8 @@ impl WorkerGroups {
                 }
                 _ => group.has.kept().map(|kept| {
                     of_large += kept.bytes;
+                    // One that shows no less of files than it has may be behind itself.
+                    of_files += if kept.bytes > 0 { kept.files } else { 0 };
                     files = files.saturating_sub(kept.files);
                     Had {
                         bytes: kept.bytes,
@@ -285,8 +286,14 @@ impl WorkerGroups {
                 }
             };
         }
+        // Linux sums up the group of all later than those of each: just after a worker has read a file the sum can lack it (#530). What
+        // the groups of this starter show of files beyond the sum is no memory of workers either.
+        let have_bytes = have
+            .bytes
+            .saturating_sub(of_files.saturating_sub(have.files));
+        self.is_too_much = limits.for_all < have_bytes;
         // The rest is in the common group, or belongs to other starters.
-        let all = have.bytes.max(of_large + of_small.saturating_sub(files));
+        let all = have_bytes.max(of_large + of_small.saturating_sub(files));
         // After an outer limit falls, end the fullest first. Lowering the combined limit while that worker is
         // still leaving could cost another one its run. Joining starters must not raise the old limit either.
         if self.is_too_much {
