@@ -403,7 +403,7 @@ pub enum Outcome<'a> {
     /// Nothing of the run has begun, and nothing will: programs that go on in this process have the heap it needs,
     /// or have left it in pieces that are too small. Or one that ended after the run came has it, and its memory was not
     /// free within a quarter of a second. Programs may have more than their limits, which the service cannot know. It gives the run to another
-    /// process, and asks here last while a run goes on that was here then. Never if no other run was there.
+    /// process, never to this one again, and asks here last with others while a run goes on that was here then. Never if no other run was there.
     NoRoom,
 }
 

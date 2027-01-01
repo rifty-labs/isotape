@@ -440,7 +440,14 @@ export function nextStep<R extends Work, P extends Place>(
     if (isAlone ? room.mayGrow : room.hasPlace) return { ...step, instead: undefined };
     if (room.ending !== undefined && (isAlone || room.mayTake)) return { ...step, instead: room.ending };
     if (isAmongAll) {
-      if (next.foundNoRoom) break;
+      if (next.foundNoRoom) {
+        // At the bound two are idle at least, see `mostProcesses`. Here that is the one that had no room for it, and one that is kept
+        // for another tenant. One of them goes for it, or this run and all behind it would wait beside both.
+        if (!room.mayGrow && room.ending === undefined && room.idle !== undefined) {
+          return { tenant, process: undefined, isAlone: true, instead: room.idle };
+        }
+        break;
+      }
       if (full !== undefined) return { ...step, process: full, instead: undefined };
       if (isDue(rules, waiting, tenant)) return { keep: { tenant, process: firstWithRoom(waiting, heapOf(next)) } };
       // Not before the one that a process is kept for: nobody else gets that, so all could wait for ever. Nobody comes to be

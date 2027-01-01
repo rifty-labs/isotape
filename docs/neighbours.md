@@ -226,17 +226,23 @@ up to its `wallMs` if they need a process one after another. So do not let one c
 ### For room in the heaps, because of a program that goes on
 
 **Short:** the run does not wait for that program to end. If a process has no room for it, it may wait there until
-programs are gone that had ended before it came, and then for a quarter of a second at most: for memory that V8 may be
-about to free, or for an isolate made ahead that has to go. Then the process sends it back. After two such processes at
-most it gets one of its own.
+programs are gone that had ended before it came, and then for a quarter of a second at most: for a program that ended
+after it came and is not gone yet, for memory that V8 may be about to free, or for an isolate made ahead that has to go.
+Then the process sends it back. After two such processes at most it gets one of its own.
 
 ⚠️ **One wait has no such bound.** If a run has its share there, but no free piece is large enough, or V8 has yet to close
 pages that it needs, and no program goes on in the process, it waits as long as that takes: until the isolates of the
 programs that have ended are gone, also of those that ended after it came, or V8 has closed the pages. Mostly that is
 some milliseconds. The longest time for the memory of a program to come back that we have seen is [about half a
-second](memory.md#when-is-the-place-of-a-run-free-again), measured for that and not for this wait. After a program that
-[does not stop](#for-a-program-that-does-not-stop) it can be up to about 4 seconds: we have read that in the code, and
-not measured it. To have one bound for all such waits is [to do](https://github.com/rifty-labs/isotape/issues/535).
+second](memory.md#when-is-the-place-of-a-run-free-again), measured for that and not for this wait. To have one bound for
+all such waits is [to do](https://github.com/rifty-labs/isotape/issues/535).
+
+After a program that [does not stop](#for-a-program-that-does-not-stop) that wait can be about 4 seconds more in the
+default placement, counted from when the end of that program is said. It is so long only if the program hardly gets a
+processor: its thread is given up once it has worked for 0.9 seconds after the stop, collections of the whole heap not
+counted, or 5 seconds after the stop, which is 4 after its end is said. We measured 3.97 to 4.01 seconds in
+12 rounds, on Linux on one machine, with all of it held to one processor beside 7 busy programs, so take them as hints.
+In `'shared-process'` such a process takes no more runs at once, and the run goes to another one.
 
 Programs can hold more of the heap than isotape plans with, and stay within their `heapMiB`: with [large strings and
 arrays](memory.md#how-are-heaps-counted) they take twice that, and many times that with arrays that they have made
@@ -283,7 +289,7 @@ gives back memory.
 
 **A run that waits for such a thread** waits 4 seconds at most. Then it begins, or goes back to the queue for another
 process, where it may have to wait for a place. If it needs the heap of that program, it also waits until V8 has taken
-that down. All this is in `waitedMs`, and never in `wallMs`. With `'shared-process'` nobody [waits for such a
+that down, as told [there](#for-room-in-the-heaps-because-of-a-program-that-goes-on). All this is in `waitedMs`, and never in `wallMs`. With `'shared-process'` nobody [waits for such a
 thread](#by-a-program-that-does-not-stop).
 
 **Your service does not rely on the worker process to end a run.** One that does not end a run within about 10 seconds

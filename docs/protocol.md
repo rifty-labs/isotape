@@ -154,8 +154,9 @@ for that program. The worker begins each run whose share is free and that finds 
   ends as "no room" at once. It waits for that only while the isolate made ahead is on its way out, 250 ms at most, and for the isolates of runs that had ended before, as above. Once no other isolate of a run is
   there it begins all the same.
 - ⚠️ If it has its share and no program goes on, the 250 ms do not hold for the isolate of a run that ended later: it waits until that
-  is gone, for a piece as for pages. Mostly some milliseconds, and up to about 4 seconds after a program that does not stop, as we read
-  the code ([#535](https://github.com/rifty-labs/isotape/issues/535)).
+  is gone, for a piece as for pages ([#535](https://github.com/rifty-labs/isotape/issues/535)). Mostly some milliseconds. After a program that
+  does not stop about 4 seconds from its `ended` on, if that hardly gets a processor, else less: 3.97 to 4.01 in 12 rounds, a hint from
+  [one machine](neighbours.md#for-room-in-the-heaps-because-of-a-program-that-goes-on). Not among strangers: there the process is `leaving` at once.
 
 Once a run was read, no program there gets more than its share if that is in the way of the run. The service gives the run to
 another process, and never to the same one again, see [there](neighbours.md#for-room-in-the-heaps-because-of-a-program-that-goes-on). As long as a run goes on that was there then, later runs go to the one that said "no room" only if there is no other, but they do
