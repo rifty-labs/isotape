@@ -1547,4 +1547,77 @@ mod tests {
         assert_eq!(site.missing_limits(Some(8)), [NO_LIMIT]);
         fs::remove_dir_all(root).unwrap();
     }
+
+    /// Linux sums up the group of all workers later than that of each: just after a worker has read a file the sum can show none of
+    /// it, nor the rest of that worker (#530). The numbers of such a look, seen on Linux 7.0. The outer limit has just fallen to 12 MiB
+    /// more than the workers have beside files.
+    #[test]
+    fn files_that_only_the_group_of_a_worker_shows_yet_are_no_memory_of_workers() {
+        let root = std::env::temp_dir().join(format!("isotape-late-sum-{}", std::process::id()));
+        // What a failed round has left.
+        let _ = fs::remove_dir_all(&root);
+        let workers = root.join(WORKERS);
+        fs::create_dir_all(workers.join(COMMON)).unwrap();
+        fs::create_dir_all(root.join(SERVICE)).unwrap();
+        let mib = 1 << 20;
+        let (all, files) = (518_504_448, 16 * mib);
+        let stat = |anon: u64, files: u64| {
+            format!("anon {anon}\nfile {files}\nshmem 0\nactive_file 0\ninactive_file {files}\n")
+        };
+        let outer = all - files + 12 * mib + 256 * mib;
+        for (file, text) in [
+            ("memory.max", outer.to_string()),
+            ("memory.swap.max", "0".into()),
+            ("isotape-service/memory.max", String::new()),
+            ("isotape-workers/memory.max", String::new()),
+            ("isotape-workers/common/cgroup.procs", String::new()),
+            ("isotape-workers/memory.current", all.to_string()),
+            ("isotape-workers/memory.stat", stat(492_945_408, 0)),
+        ] {
+            fs::write(root.join(file), text).unwrap();
+        }
+        let site = Site {
+            root: root.clone(),
+            above: vec![root.clone()],
+            leaf: None,
+            not_ours: None,
+        };
+        let layout = Layout::open(&site, 256).unwrap();
+        let of = [
+            (1, 247_320_576, 246_439_936, 0),
+            (2, 247_615_488, 246_439_936, 0),
+            (3, 22_671_360, 5_361_664, files),
+        ]
+        .map(|(number, has, anon, files)| {
+            let folder = workers.join(format!("worker-{number}"));
+            fs::create_dir(&folder).unwrap();
+            fs::write(folder.join("memory.current"), has.to_string()).unwrap();
+            fs::write(folder.join("memory.stat"), stat(anon, files)).unwrap();
+            fs::write(folder.join("memory.max"), "").unwrap();
+            let group = Group {
+                number,
+                has: Has::open(&folder).unwrap(),
+                limit: to_write(&folder.join("memory.max")).unwrap(),
+                folder,
+                set: None,
+                had: None,
+            };
+            (number, Box::new(group))
+        });
+        let mut groups = WorkerGroups {
+            layout,
+            keeper: None,
+            of: of.into(),
+            requested_mib: 256,
+            at_floor: false,
+            most: 0,
+            is_too_much: false,
+            for_all: None,
+        };
+        groups.bound().unwrap();
+        assert!(!groups.is_too_much(), "no worker has to end");
+        let for_all = fs::read_to_string(workers.join("memory.max")).unwrap();
+        assert_eq!(for_all, (outer - 256 * mib).to_string());
+        fs::remove_dir_all(root).unwrap();
+    }
 }
