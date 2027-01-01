@@ -394,6 +394,11 @@ have left more than 320 MiB in V8, nothing begins any more in the process, also 
 takes no new ones [from 256 MiB on](#can-a-tenant-wear-out-processes). So a longer list never takes more than 128 MiB,
 whoever fills it.
 
+⚠️ That bound rests on what isotape estimates ended programs have left, from a sample of their memory, not on a count of
+the entries in the list. With an honest sample there is room to spare: in our test, programs that each leave 60,000 new
+entries stopped beginning before they had left 70 percent of what the bound allows. For a program that sets out to get a
+low estimate, "never" is not proven: [#549](https://github.com/rifty-labs/isotape/issues/549).
+
 **Very many functions of WebAssembly are not enough either.** V8 has a table with a place for each of them, for the whole
 process, and it cannot grow. V8 opens it in pieces, some two thousand in all, and nobody can stop V8 once it makes a module or an
 instance. So before that isotape reads how many pieces are open, and adds the most that all modules and instances can

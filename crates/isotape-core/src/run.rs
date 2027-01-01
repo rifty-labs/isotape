@@ -1990,7 +1990,9 @@ pub(crate) mod tests {
         panic!("{notes} notes, and programs still begin");
     }
 
-    /// The sample of `malloc` sees some 120 bytes for each note with its places in the table, and the floor is [`malloc::NOTE`].
+    /// The sample of `malloc` sees some 120 bytes for each note with its places in the table, and the floor is [`malloc::NOTE`]. So
+    /// nothing begins any more well before ended programs have left as many as they may: `docs/neighbours.md` says before 70 percent,
+    /// for programs such as these.
     #[test]
     #[cfg(feature = "ptrcomp")]
     fn the_list_of_imports_stays_in_its_room_with_what_the_sample_sees() {
@@ -2001,26 +2003,27 @@ pub(crate) mod tests {
         let list = fill_the_list_of_imports(|_, left| left);
         report(&list);
         assert!(
-            list.before_the_last <= malloc::MOST_NOTES_LEFT,
-            "{} notes before the last program that began",
-            list.before_the_last
+            list.notes < malloc::MOST_NOTES_LEFT / 10 * 7,
+            "{} notes when nothing began any more",
+            list.notes
         );
     }
 
-    /// The sample is no count: it can see less than there is, if not by much over so many blocks. Here it sees 79 bytes for each
-    /// note, one less than [`malloc::NOTE`], and the list has to stay in its room all the same.
+    /// The bound stands on the sample, not on a count of notes, and the sample can see less than there is. Here it sees 79 bytes for
+    /// each note, one less than [`malloc::NOTE`], and the list goes past its room: `docs/neighbours.md` says so, see
+    /// <https://github.com/rifty-labs/isotape/issues/549>. Only what the sample has seen is set, V8 and the notes are real. When the
+    /// notes are counted, this fails, and the warning has to go.
     #[test]
     #[cfg(feature = "ptrcomp")]
-    fn the_list_of_imports_stays_in_its_room_also_when_the_sample_sees_less() {
-        if !is_alone(
-            "run::tests::the_list_of_imports_stays_in_its_room_also_when_the_sample_sees_less",
-        ) {
+    fn the_list_of_imports_goes_past_its_room_when_the_sample_sees_less() {
+        if !is_alone("run::tests::the_list_of_imports_goes_past_its_room_when_the_sample_sees_less")
+        {
             return;
         }
         let list = fill_the_list_of_imports(|notes, _| (malloc::NOTE - 1) * notes);
         report(&list);
         assert!(
-            list.before_the_last <= malloc::MOST_NOTES_LEFT,
+            list.before_the_last > malloc::MOST_NOTES_LEFT,
             "{} notes before the last program that began, {} bytes left as sampled at the end",
             list.before_the_last,
             list.left
