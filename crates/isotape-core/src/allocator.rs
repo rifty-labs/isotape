@@ -153,7 +153,26 @@ impl Budget {
         add_up_to(&self.used, len, self.limit).then(|| Held {
             budget: self.clone(),
             len,
+            has_a_mapping: false,
         })
+    }
+
+    /// [`hold`](Self::hold), for bytes that a program has in place of a buffer that `give_back` frees. If that was a large one, the bytes
+    /// keep its place among the large buffers of the program until they go, so that they count as if they had been copied into it.
+    pub(crate) fn hold_in_place_of(
+        self: &Arc<Self>,
+        len: usize,
+        give_back: impl FnOnce(),
+    ) -> Option<Held> {
+        let has_a_mapping = addresses::keeping_a_mapping(give_back);
+        let Some(mut held) = self.hold(len) else {
+            if has_a_mapping {
+                addresses::is_unmapped(&self.taken);
+            }
+            return None;
+        };
+        held.has_a_mapping = has_a_mapping;
+        Some(held)
     }
 
     fn reserve(&self, len: usize) -> bool {
@@ -238,11 +257,16 @@ impl Budget {
 pub(crate) struct Held {
     budget: Arc<Budget>,
     len: usize,
+    /// See [`Budget::hold_in_place_of`].
+    has_a_mapping: bool,
 }
 
 impl Drop for Held {
     fn drop(&mut self) {
         self.budget.release(self.len);
+        if self.has_a_mapping {
+            addresses::is_unmapped(&self.budget.taken);
+        }
     }
 }
 

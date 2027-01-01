@@ -9,7 +9,7 @@ use std::os::unix::fs::FileExt;
 use std::os::unix::process::CommandExt;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use service::{Job, Service, command};
+use service::{Job, Model, Service, command};
 
 const MIB: usize = 1 << 20;
 
@@ -168,4 +168,180 @@ fn a_worker_without_a_file_takes_no_place() {
 fn a_file_that_can_be_written_is_refused() {
     let (writer, _reader) = file();
     silent(&writer).end().assert_said(1, "open for writing");
+}
+
+/// From about 960 KiB on a buffer is large: docs/api.md, "Memory of a program".
+const LARGE: usize = 961 << 10;
+
+/// Makes large buffers into `made` until one is refused, and says how.
+const MORE: &str = "const LARGE = 961 << 10;
+    const more = (made) => { try { for (;;) made.push(new ArrayBuffer(LARGE)) } catch (error) { return error.name } };";
+
+/// How the long bytes of an answer come. By the pipe a large array stays where it came, in the message. The service
+/// sends them so on macOS always, and on Linux at times, as when `/dev/shm` has no room for them.
+#[derive(Clone, Copy, Debug)]
+enum By {
+    Pipe,
+    File,
+}
+
+/// A worker that answers each call of a program with an array of one large array.
+struct Large {
+    service: Service,
+    by: By,
+}
+
+impl Large {
+    fn worker(by: By) -> Self {
+        let service = match by {
+            By::Pipe => Service::new(),
+            By::File => {
+                let (service, file) = worker_with_a_file();
+                // The bytes are copied out as each answer is read, so one place does for all.
+                file.write_all_at(&vec![7; LARGE], 0).unwrap();
+                // The worker has its own descriptor of it.
+                drop(file);
+                service
+            }
+        };
+        Self { service, by }
+    }
+
+    fn answer(&mut self, run: u32, count: usize) {
+        for _ in 0..count {
+            let call = self.service.call_of(run);
+            match self.by {
+                By::Pipe => {
+                    let one = Model::Array(vec![Model::Bytes(vec![7; LARGE])]);
+                    self.service.answer(&call, &one);
+                }
+                By::File => self.service.answer_places(&call, &[(0, LARGE as u32)]),
+            }
+        }
+    }
+}
+
+/// A program that keeps `kept` large arrays of answers, then makes large buffers until it is refused, and asks for one
+/// more large array, which is refused, too. Then it lets go of the arrays, asks once more, which is answered, and makes
+/// large buffers again.
+fn keeps(kept: usize) -> String {
+    format!(
+        "{MORE} export default async (_, {{ ask }}) => {{
+           let kept = [];
+           for (let i = 0; i < {kept}; i++) kept.push((await ask())[0]);
+           const whole = kept.every((x) => x.length === LARGE && x[0] === 7 && x[LARGE - 1] === 7);
+           const made = [];
+           const refused = more(made);
+           const before = made.length;
+           const over = await ask().then(() => 'one more', (error) => `${{error.name}} ${{error.code}}`);
+           kept = undefined;
+           // Arrays of answers come back once the program has waited for something, not yet in the same turn.
+           await ask();
+           const again = more(made);
+           return `${{whole}} ${{before}} ${{refused}}, ${{over}}, ${{made.length - before}} ${{again}}`;
+         }}"
+    )
+}
+
+/// Room for 1,200 MiB of buffers: the count is reached long before.
+fn large_job<'a>(code: &'a str, host: &'a [&'a str]) -> Job<'a> {
+    Job {
+        host,
+        buffers_mib: 1200,
+        ..Job::new(code)
+    }
+}
+
+/// docs/api.md, "Memory of a program", and docs/memory.md, "There are limits for the addresses they take, too":
+/// an array that the program keeps where its answer came is one of the 1,024, as one copied out of the file is, until
+/// the program lets go of it. One answer more is a `RangeError` of its call, and the run goes on.
+#[test]
+fn a_large_array_counts_the_same_by_the_pipe_and_by_the_file() {
+    const KEPT: usize = 100;
+    let code = keeps(KEPT);
+    let outcome = |by| {
+        let mut large = Large::worker(by);
+        let run = large.service.start(&large_job(&code, &["ask"]));
+        large.answer(run, KEPT + 1);
+        let call = large.service.call_of(run);
+        large.service.answer(&call, &Model::Null);
+        let ended = large.service.end_of(run);
+        large.service.close().assert_quiet();
+        format!("{by:?}: {}", said(&ended))
+    };
+    let expected = |by| {
+        let made = 1024 - KEPT;
+        format!("{by:?}: true {made} RangeError, RangeError VALUE_TOO_LARGE, {KEPT} RangeError")
+    };
+    let by = [By::Pipe, By::File];
+    assert_eq!(by.map(outcome), by.map(expected));
+}
+
+/// The same beside a program that has all that programs share: then each has 64, and those it keeps of answers are
+/// among them.
+#[test]
+fn a_large_array_counts_the_same_by_the_pipe_and_by_the_file_beside_one_that_has_all() {
+    const FEW: usize = 64;
+    let has_all = format!(
+        "{MORE} export default async (_, {{ wait }}) => {{
+           const all = [];
+           const refused = more(all);
+           await wait();
+           return `${{all.length}} ${{refused}}`;
+         }}"
+    );
+    let code = keeps(FEW);
+    let outcome = |by| {
+        let mut large = Large::worker(by);
+        let first = large.service.start(&large_job(&has_all, &["wait"]));
+        // Now it has them all.
+        let waits = large.service.call_of(first);
+        let second = large.service.start(&large_job(&code, &["ask"]));
+        large.answer(second, FEW + 1);
+        let call = large.service.call_of(second);
+        large.service.answer(&call, &Model::Null);
+        let ended = large.service.end_of(second);
+        large.service.answer(&waits, &Model::Null);
+        let first = large.service.end_of(first);
+        large.service.close().assert_quiet();
+        format!("{by:?}: {}, {}", said(&first), said(&ended))
+    };
+    let expected = |by| {
+        let second = format!("true 0 RangeError, RangeError VALUE_TOO_LARGE, {FEW} RangeError");
+        format!("{by:?}: 1024 RangeError, {second}")
+    };
+    let by = [By::Pipe, By::File];
+    assert_eq!(by.map(outcome), by.map(expected));
+}
+
+/// An array of 64 to 960 KiB stays in its message, too, and is none of the large ones. The large buffer that goes next, on
+/// the same thread, still gives back its place: the program can make all 1,024 after it.
+#[test]
+fn a_large_buffer_gives_back_its_place_after_a_smaller_array_came_by_the_pipe() {
+    const SMALLER: usize = 100 << 10;
+    let code = format!(
+        "{MORE} export default async (_, {{ ask }}) => {{
+           const smaller = await ask();
+           // Its memory goes at once, and not when V8 collects garbage on a thread of its own.
+           new ArrayBuffer(LARGE).transfer(0);
+           const made = [];
+           const refused = more(made);
+           return `${{smaller.length}}, ${{made.length}} ${{refused}}`;
+         }}"
+    );
+    let mut service = Service::new();
+    let run = service.start(&large_job(&code, &["ask"]));
+    let call = service.call_of(run);
+    service.answer(&call, &Model::Bytes(vec![7; SMALLER]));
+    let ended = service.end_of(run);
+    service.close().assert_quiet();
+    assert_eq!(said(&ended), format!("{SMALLER}, 1024 RangeError"));
+}
+
+/// The text a run gave, or how it ended.
+fn said(ended: &service::Ended) -> String {
+    match &ended.outcome {
+        service::Outcome::Ok(Model::String(units)) => String::from_utf16_lossy(units),
+        _ => format!("{ended:?}"),
+    }
 }

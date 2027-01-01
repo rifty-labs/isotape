@@ -90,9 +90,10 @@ impl Watched {
         self.share.counted_with_code() + self.array_buffers.used() + memory.working() >= LARGE
     }
 
-    /// Counts `len` bytes as an `ArrayBuffer` of the program. `None` if they go over its limit.
-    pub(crate) fn hold(&self, len: usize) -> Option<Held> {
-        self.array_buffers.hold(len)
+    /// Counts `len` bytes as an `ArrayBuffer` of the program. `None` if they go over its limit. See
+    /// [`Budget::hold_in_place_of`](crate::allocator::Budget::hold_in_place_of).
+    pub(crate) fn hold_in_place_of(&self, len: usize, give_back: impl FnOnce()) -> Option<Held> {
+        self.array_buffers.hold_in_place_of(len, give_back)
     }
 }
 
