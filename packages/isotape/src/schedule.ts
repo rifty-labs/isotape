@@ -36,6 +36,8 @@ export interface Work {
   readonly neverUp: number;
   /** Whether one of them had no room for it. */
   readonly foundNoRoom: boolean;
+  /** The last that had none. What is in the way there may be of a program that has ended, and then nothing else here says so. */
+  readonly noRoomIn?: Place | undefined;
 }
 
 /** What counts of a process here. */
@@ -419,9 +421,9 @@ export function nextStep<R extends Work, P extends Place>(
     let full: P | undefined;
     if (isAmongAll) {
       const heapMiB = heapOf(next);
-      const process = heapMiB < tooMuch || waiting.kept?.tenant === tenant ? withRoom(waiting, tenant, heapMiB) : undefined;
+      const process = heapMiB < tooMuch || waiting.kept?.tenant === tenant ? withRoom(waiting, tenant, heapMiB, next.noRoomIn) : undefined;
       if (process === undefined) tooMuch = Math.min(tooMuch, heapMiB);
-      else if (process.isFull) full = process;
+      else if (process.isFull || process === next.noRoomIn) full = process;
       else return { tenant, process, isAlone, instead: undefined };
     } else if (!isAlone) {
       const process = waiting.open.get(tenant.name)?.[0];
@@ -471,12 +473,12 @@ function heapIn<R, P extends Place>({ open }: Waiting<R, P>, { name }: Tenant<R>
   return heapMiB;
 }
 
-/** The oldest process of all that has room for the next run of this tenant, mostly the first. One that `isFull` only if no other has. */
-function withRoom<R, P extends Place>({ open, kept }: Waiting<R, P>, tenant: Tenant<R>, heapMiB: number): P | undefined {
+/** The oldest process of all that has room for the next run of this tenant, mostly the first. One that `isFull`, or had no room for that run, only if no other has. */
+function withRoom<R, P extends Place>({ open, kept }: Waiting<R, P>, tenant: Tenant<R>, heapMiB: number, noRoomIn: Place | undefined): P | undefined {
   let full: P | undefined;
   for (const process of open.get(ALL) ?? []) {
     if (!hasRoom(process, heapMiB) || (kept?.process === process && kept.tenant !== tenant)) continue;
-    if (!process.isFull) return process;
+    if (!process.isFull && process !== noRoomIn) return process;
     full ??= process;
   }
   return full;

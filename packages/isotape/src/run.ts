@@ -114,6 +114,8 @@ export class Run {
   neverUp = 0;
   /** Whether one of them had no room for it. */
   foundNoRoom = false;
+  /** The last that had none. */
+  noRoomIn: WorkerProcess | undefined;
   /** Which it is of all that its process was given. */
   nth = 0;
   startedAt = 0;

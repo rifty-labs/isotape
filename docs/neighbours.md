@@ -230,6 +230,14 @@ programs are gone that had ended before it came, and then for a quarter of a sec
 about to free, or for an isolate made ahead that has to go. Then the process sends it back. After two such processes at
 most it gets one of its own.
 
+⚠️ **One wait has no such bound.** If a run has its share there, but no free piece is large enough, or V8 has yet to close
+pages that it needs, and no program goes on in the process, it waits as long as that takes: until the isolates of the
+programs that have ended are gone, also of those that ended after it came, or V8 has closed the pages. Mostly that is
+some milliseconds. The longest time for the memory of a program to come back that we have seen is [about half a
+second](memory.md#when-is-the-place-of-a-run-free-again), measured for that and not for this wait. After a program that
+[does not stop](#for-a-program-that-does-not-stop) it can be up to about 4 seconds: we have read that in the code, and
+not measured it. To have one bound for all such waits is [to do](https://github.com/rifty-labs/isotape/issues/535).
+
 Programs can hold more of the heap than isotape plans with, and stay within their `heapMiB`: with [large strings and
 arrays](memory.md#how-are-heaps-counted) they take twice that, and many times that with arrays that they have made
 shorter. So one program with the default `heapMiB` can take nearly all there is in a process. If a run finds no room

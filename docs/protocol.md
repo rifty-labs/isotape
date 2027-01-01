@@ -86,7 +86,7 @@ string, or `2` and a double. The outcomes:
 | 6 | environment | varint length, the state | `prepare` |
 | 7 | cannot be kept | a text: what the setup left | `prepare` |
 | 8 | not begun | nothing of it has begun or will | both, after `leaving` or `worn-out` |
-| 9 | no room | nothing of it has begun or will: programs that go on there have the heap it needs, or have left it in pieces that are too small | run, if there was another one in the process while it was |
+| 9 | no room | nothing of it has begun or will: programs that go on there have the heap it needs, or have left it in pieces that are too small, or one that ended after the run came had it and was not gone within 250 ms | run, if there was another one in the process while it was |
 
 **Start and end.** Both sides send `hello` first, but a worker that cannot run programs `unavailable`; the service need not wait for the worker's before it
 sends more. To one with `--ahead` it sends nothing before that: its runs may go to another process if it is never up,
@@ -153,9 +153,12 @@ for that program. The worker begins each run whose share is free and that finds 
 - If there is room, but no free piece of the 4 GiB is as large as the run's `heapMiB`, or 1 GiB if that is less, and 256 KiB more, the run
   ends as "no room" at once. It waits for that only while the isolate made ahead is on its way out, 250 ms at most, and for the isolates of runs that had ended before, as above. Once no other isolate of a run is
   there it begins all the same.
+- ⚠️ If it has its share and no program goes on, the 250 ms do not hold for the isolate of a run that ended later: it waits until that
+  is gone, for a piece as for pages. Mostly some milliseconds, and up to about 4 seconds after a program that does not stop, as we read
+  the code ([#535](https://github.com/rifty-labs/isotape/issues/535)).
 
 Once a run was read, no program there gets more than its share if that is in the way of the run. The service gives the run to
-another process, see [there](neighbours.md#for-room-in-the-heaps-because-of-a-program-that-goes-on). As long as a run goes on that was there then, later runs go to the one that said "no room" only if there is no other, but they do
+another process, and never to the same one again, see [there](neighbours.md#for-room-in-the-heaps-because-of-a-program-that-goes-on). As long as a run goes on that was there then, later runs go to the one that said "no room" only if there is no other, but they do
 not wait: only the worker knows whether they have room. After the second time, with "not begun" counted as well, a run gets a process that
 is given nothing else, and after the first "no room" if all runs of the process are of one tenant. There, or if no other run was in the
 process for as long as this one, "no room" is `out-of-order`: a worker that a program owns could send a run around without end.

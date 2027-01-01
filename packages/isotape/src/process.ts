@@ -793,7 +793,10 @@ export class WorkerProcess implements ChildOwner, Holder, Place {
   #sentAway(run: Run, hadNoRoom: boolean): void {
     // Only programs of others can have its room. From an empty process it would go on to the next one for nothing.
     if (hadNoRoom && this.#lastBeside < run.nth) throw new ProtocolError("out-of-order");
-    run.foundNoRoom ||= hadNoRoom;
+    if (hadNoRoom) {
+      run.foundNoRoom = true;
+      run.noRoomIn = this;
+    }
     if (run.cancelled) run.endUnstarted();
     this.#free(run, hadNoRoom);
   }

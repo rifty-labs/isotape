@@ -401,7 +401,8 @@ pub enum Outcome<'a> {
     /// here, see [`wear_out`](crate::Session::wear_out). The service gives it to another process.
     NotBegun,
     /// Nothing of the run has begun, and nothing will: programs that go on in this process have the heap it needs,
-    /// or have left it in pieces that are too small. They may have more than their limits, which the service cannot know. It gives the run to another
+    /// or have left it in pieces that are too small. Or one that ended after the run came has it, and its memory was not
+    /// free within a quarter of a second. Programs may have more than their limits, which the service cannot know. It gives the run to another
     /// process, and asks here last while a run goes on that was here then. Never if no other run was there.
     NoRoom,
 }

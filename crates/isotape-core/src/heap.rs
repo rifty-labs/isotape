@@ -279,7 +279,7 @@ static THE_TURN_IS_LOST: AtomicBool = AtomicBool::new(false);
 /// V8 can close pages of its own accord, on a thread of its own, and nothing else may happen after that.
 static ENOUGH_BELOW: AtomicUsize = AtomicUsize::new(0);
 
-/// For how long a run waits beside programs that go on, for memory that nobody needs any more: pages that V8 has yet to
+/// For how long a run waits beside programs that go on, or for its share, for memory that nobody needs any more: pages that V8 has yet to
 /// close, isolates of runs that have ended meanwhile, or the one that no run waits for. Mostly enough: the last
 /// has to be loaded first if that is under way, and the slowest state we built took 0.18 seconds for all of it, in a release build
 /// on one machine. On a slower or a busy one the wait can be in vain, and the run goes to another process. If the memory is not
@@ -475,7 +475,8 @@ pub(crate) struct Claim {
 pub(crate) enum Refused {
     /// The process is about to end, or the run was cancelled.
     NotBegun,
-    /// Programs that go on have what it needs, or have left it in pieces that are too small.
+    /// Programs that go on have what it needs, or have left it in pieces that are too small. Or the isolate of a run that ended
+    /// after this one was accepted has its share, and was not gone within [`FREED_WITHIN`].
     NoRoom,
 }
 
@@ -505,7 +506,8 @@ impl Claim {
     /// - while a [`Hold`] is there that is older;
     /// - for the isolates of runs that had ended before this one was accepted;
     /// - for V8 to close pages that nobody needs, if no program goes on that could have them instead;
-    /// - for those pages, and for isolates of runs that ended later, for [`FREED_WITHIN`] at most.
+    /// - for those pages, and for isolates of runs that ended later, for [`FREED_WITHIN`] at most. If it has its share and no program
+    ///   goes on, it waits for such an isolate without that bound: <https://github.com/rifty-labs/isotape/issues/535>.
     ///
     /// Beside others it also needs [a piece](Self::has_a_piece) for its largest object. For that alone it waits only
     /// for the isolates of runs that had ended before, and for the one that no run waits for.
@@ -567,11 +569,11 @@ impl Claim {
             }
             let one_goes = heap.has_ended(|turn| turn <= self.turn);
             let mut at_most = None;
-            // Isolates of runs that ended later hold the share too, if the last program said its end after the run came or while
-            // it waited. They have the bound as well, or it would be lost then. Without a program beside it, the run still waits
-            // for pages and for a piece without one: nobody else can have those.
-            let ended_later = !has_share && heap.has_ended(|_| true);
-            if is_open && !one_goes && (heap.has_running() || ended_later) {
+            // If it lacks its share, a program that goes on has that, or the isolate of a run that ended later: the last program may
+            // have said its end after this run came, or while it waited. The bound is for both. With its share and no program beside
+            // it, the run waits for pages and for a piece without one, also if such an isolate has them:
+            // <https://github.com/rifty-labs/isotape/issues/535>.
+            if is_open && !one_goes && (!has_share || heap.has_running()) {
                 // What programs have beyond their shares they may keep, and so with the places they have. So nothing can come of a
                 // wait. V8 may be closing pages that it had taken out of its store before: that is rare, and not waited for.
                 let in_vain = if has_share {
