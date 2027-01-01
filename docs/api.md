@@ -1782,6 +1782,9 @@ resort below can come first. Two things outside the worker process are a last re
 - **isotape ends a worker process** that has more than half of all memory there is, if less than an eighth is left. With
   [memory groups](memory.md#a-memory-group-for-each-worker-process) it can also end the largest worker if a lower
   outer limit leaves too little room for the workers together, even if the machine has memory to spare.
+  ⚠️ If some workers [got no group of their own](memory.md#how-do-you-know-and-what-can-you-change) and share one,
+  a smaller worker can end before the largest, and more tenants than needed can lose their runs
+  ([#540](https://github.com/rifty-labs/isotape/issues/540)).
   The reason says "short of memory" in both cases. With groups it lists both possibilities because the
   starter reports them the same way.
 
