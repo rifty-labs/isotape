@@ -249,7 +249,12 @@ impl WorkerGroups {
     /// Only the workers' own usage affects the limits of individual workers. An error for one leaves the others running.
     pub fn bound(&mut self) -> io::Result<()> {
         self.is_too_much = false;
-        let Now { have, limits } = self.layout.read()?;
+        let now = self.layout.read()?;
+        self.bound_by(now)
+    }
+
+    /// `now` is from before this looks at the group of each.
+    fn bound_by(&mut self, Now { have, limits }: Now) -> io::Result<()> {
         self.at_floor = limits.at_floor;
         self.most = limits.most;
         let mut done = Ok(());
@@ -288,9 +293,13 @@ impl WorkerGroups {
         }
         // Linux sums up the group of all later than those of each: just after a worker has read a file the sum can lack it (#530). What
         // the groups of this starter show of files beyond the sum is no memory of workers either.
-        let have_bytes = have
-            .bytes
-            .saturating_sub(of_files.saturating_sub(have.files));
+        let late = of_files.saturating_sub(have.files);
+        let mut have_bytes = have.bytes;
+        if late > 0 {
+            // Or the worker has read it since the look at all, and then it is not in that number: the larger of two has it.
+            let since = self.layout.have.all()?.saturating_sub(have.files);
+            have_bytes = have_bytes.max(since).saturating_sub(late);
+        }
         self.is_too_much = limits.for_all < have_bytes;
         // The rest is in the common group, or belongs to other starters.
         let all = have_bytes.max(of_large + of_small.saturating_sub(files));
@@ -1555,76 +1564,157 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
-    /// Linux sums up the group of all workers later than that of each: just after a worker has read a file the sum can show none of
-    /// it, nor the rest of that worker (#530). The numbers of such a look, seen on Linux 7.0. The outer limit has just fallen to 12 MiB
-    /// more than the workers have beside files.
+    /// Three workers, the third with 16 MiB of a file, in a directory laid out like the groups. The numbers are those of a look on
+    /// Linux 7.0, in which the sum of all showed nothing yet of the third (#530).
+    struct Look {
+        name: &'static str,
+        /// What all have when the starter looks at all, and when it looks at each.
+        all: [u64; 2],
+        /// What the sum shows of files.
+        files: u64,
+        /// What the third has, with its file.
+        third: u64,
+        /// What the workers may have together.
+        budget: u64,
+    }
+
+    const FILE: u64 = 16 << 20;
+    const ALL: u64 = 518_504_448;
+    const THIRD: u64 = 22_671_360;
+
+    impl Look {
+        /// Whether there is too much, and what was written as the limit of all and of the third.
+        fn take(self) -> (bool, [String; 2]) {
+            let name = format!("isotape-look-{}-{}", self.name, std::process::id());
+            let root = std::env::temp_dir().join(name);
+            // What a failed round has left.
+            let _ = fs::remove_dir_all(&root);
+            let workers = root.join(WORKERS);
+            fs::create_dir_all(workers.join(COMMON)).unwrap();
+            fs::create_dir_all(root.join(SERVICE)).unwrap();
+            let stat = |anon: u64, files: u64| {
+                format!(
+                    "anon {anon}\nfile {files}\nshmem 0\nactive_file 0\ninactive_file {files}\n"
+                )
+            };
+            for (file, text) in [
+                ("memory.max", (self.budget + (256 << 20)).to_string()),
+                ("memory.swap.max", "0".into()),
+                ("isotape-service/memory.max", String::new()),
+                ("isotape-workers/memory.max", String::new()),
+                ("isotape-workers/common/cgroup.procs", String::new()),
+                ("isotape-workers/memory.current", self.all[0].to_string()),
+                ("isotape-workers/memory.stat", stat(492_945_408, self.files)),
+            ] {
+                fs::write(root.join(file), text).unwrap();
+            }
+            let site = Site {
+                root: root.clone(),
+                above: vec![root.clone()],
+                leaf: None,
+                not_ours: None,
+            };
+            let layout = Layout::open(&site, 256).unwrap();
+            let of = [
+                (1, 247_320_576, 246_439_936, 0),
+                (2, 247_615_488, 246_439_936, 0),
+                (3, self.third, 5_361_664, FILE),
+            ]
+            .map(|(number, has, anon, files)| {
+                let folder = workers.join(format!("worker-{number}"));
+                fs::create_dir(&folder).unwrap();
+                fs::write(folder.join("memory.current"), has.to_string()).unwrap();
+                fs::write(folder.join("memory.stat"), stat(anon, files)).unwrap();
+                fs::write(folder.join("memory.max"), "").unwrap();
+                let group = Group {
+                    number,
+                    has: Has::open(&folder).unwrap(),
+                    limit: to_write(&folder.join("memory.max")).unwrap(),
+                    folder,
+                    set: None,
+                    had: None,
+                };
+                (number, Box::new(group))
+            });
+            let mut groups = WorkerGroups {
+                layout,
+                keeper: None,
+                of: of.into(),
+                requested_mib: 256,
+                at_floor: false,
+                most: 0,
+                is_too_much: false,
+                for_all: None,
+            };
+            let now = groups.layout.read().unwrap();
+            fs::write(workers.join("memory.current"), self.all[1].to_string()).unwrap();
+            groups.bound_by(now).unwrap();
+            let written = ["memory.max", "worker-3/memory.max"]
+                .map(|file| fs::read_to_string(workers.join(file)).unwrap());
+            fs::remove_dir_all(root).unwrap();
+            (groups.is_too_much(), written)
+        }
+    }
+
+    /// Else the starter ends the largest, which has done nothing.
     #[test]
     fn files_that_only_the_group_of_a_worker_shows_yet_are_no_memory_of_workers() {
-        let root = std::env::temp_dir().join(format!("isotape-late-sum-{}", std::process::id()));
-        // What a failed round has left.
-        let _ = fs::remove_dir_all(&root);
-        let workers = root.join(WORKERS);
-        fs::create_dir_all(workers.join(COMMON)).unwrap();
-        fs::create_dir_all(root.join(SERVICE)).unwrap();
-        let mib = 1 << 20;
-        let (all, files) = (518_504_448, 16 * mib);
-        let stat = |anon: u64, files: u64| {
-            format!("anon {anon}\nfile {files}\nshmem 0\nactive_file 0\ninactive_file {files}\n")
-        };
-        let outer = all - files + 12 * mib + 256 * mib;
-        for (file, text) in [
-            ("memory.max", outer.to_string()),
-            ("memory.swap.max", "0".into()),
-            ("isotape-service/memory.max", String::new()),
-            ("isotape-workers/memory.max", String::new()),
-            ("isotape-workers/common/cgroup.procs", String::new()),
-            ("isotape-workers/memory.current", all.to_string()),
-            ("isotape-workers/memory.stat", stat(492_945_408, 0)),
-        ] {
-            fs::write(root.join(file), text).unwrap();
+        let budget = ALL - FILE + (12 << 20);
+        let (is_too_much, written) = Look {
+            name: "late",
+            all: [ALL; 2],
+            files: 0,
+            third: THIRD,
+            budget,
         }
-        let site = Site {
-            root: root.clone(),
-            above: vec![root.clone()],
-            leaf: None,
-            not_ours: None,
-        };
-        let layout = Layout::open(&site, 256).unwrap();
-        let of = [
-            (1, 247_320_576, 246_439_936, 0),
-            (2, 247_615_488, 246_439_936, 0),
-            (3, 22_671_360, 5_361_664, files),
-        ]
-        .map(|(number, has, anon, files)| {
-            let folder = workers.join(format!("worker-{number}"));
-            fs::create_dir(&folder).unwrap();
-            fs::write(folder.join("memory.current"), has.to_string()).unwrap();
-            fs::write(folder.join("memory.stat"), stat(anon, files)).unwrap();
-            fs::write(folder.join("memory.max"), "").unwrap();
-            let group = Group {
-                number,
-                has: Has::open(&folder).unwrap(),
-                limit: to_write(&folder.join("memory.max")).unwrap(),
-                folder,
-                set: None,
-                had: None,
-            };
-            (number, Box::new(group))
-        });
-        let mut groups = WorkerGroups {
-            layout,
-            keeper: None,
-            of: of.into(),
-            requested_mib: 256,
-            at_floor: false,
-            most: 0,
-            is_too_much: false,
-            for_all: None,
-        };
-        groups.bound().unwrap();
-        assert!(!groups.is_too_much(), "no worker has to end");
-        let for_all = fs::read_to_string(workers.join("memory.max")).unwrap();
-        assert_eq!(for_all, (outer - 256 * mib).to_string());
-        fs::remove_dir_all(root).unwrap();
+        .take();
+        assert!(!is_too_much, "no worker has to end");
+        // The third may have half of the 12 MiB that are left, rounded down.
+        assert_eq!(written, [budget.to_string(), "10701600".into()]);
+    }
+
+    /// In each the workers have 4 MiB too much beside files, and the limit of all has to wait until one has ended.
+    #[test]
+    fn files_hide_no_memory_that_is_too_much() {
+        let budget = ALL - FILE - (4 << 20);
+        let (all, third) = ([ALL; 2], THIRD);
+        for look in [
+            Look {
+                name: "in-both",
+                all,
+                files: FILE,
+                third,
+                budget,
+            },
+            // The third reads its file between the look at all and the one at its group.
+            Look {
+                name: "read-since",
+                all: [ALL - FILE, ALL],
+                files: 0,
+                third,
+                budget,
+            },
+            // The kernel takes it back right after that look, before the second one at all.
+            Look {
+                name: "given-back",
+                all: [ALL, ALL - FILE],
+                files: 0,
+                third,
+                budget,
+            },
+            // A group that shows no less of files than it has is behind itself. Nobody knows how much of it is files.
+            Look {
+                name: "behind",
+                all,
+                files: 0,
+                third: FILE,
+                budget: ALL - (4 << 20),
+            },
+        ] {
+            let name = look.name;
+            let (is_too_much, [for_all, _]) = look.take();
+            assert!(is_too_much, "{name}");
+            assert_eq!(for_all, "", "{name}");
+        }
     }
 }

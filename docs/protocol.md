@@ -552,9 +552,11 @@ the group of the service, such as a systemd unit or a container
   combined limit, one thirty-second of the outer size clamped to 16 through 256 MiB. If the gap would leave
   less than half the remaining room for this worker, allow half instead. Always allow what it already has.
   A small worker (no larger than the gap) gets its limit rounded down in steps of a sixteenth of the gap.
-- *Worker usage.* Subtract reclaimable cached files from `memory.current` using `memory.stat`. For all workers
-  together, take the larger amount of files from `isotape-workers` and from the starter's own worker groups: Linux
-  sums the outer group later, and just after a read it can lack the file. Shared memory,
+- *Worker usage.* Subtract reclaimable cached files from `memory.current` using `memory.stat`. Linux can update
+  `memory.stat` of `isotape-workers` later than that of a worker's group, so just after a read the file can be missing
+  there. If the starter's own worker groups show more files together, it subtracts that larger amount for all workers. A worker
+  may have read the file only after the starter read `memory.current` for all, so it then reads that once more and takes the
+  larger value. Files in `common` and those of other starters' workers show only in `isotape-workers`. Shared memory,
   file names and memory given back with `MADV_FREE` then written again count as taken. When more than twice
   the gap remains, a small worker needs only one read. Any part of that reading that might be files counts
   against its room to grow. The workers' group includes workers of other starters and those in `common`.
@@ -582,7 +584,8 @@ the group of the service, such as a systemd unit or a container
   start in `common`, `group` says so, and the next starter removes what is left. `isotape-service` and `isotape-workers` stay.
 - *What it costs.* Agreement takes two `fcntl` calls once per starter. Each normal look reads `/proc/meminfo`,
   one `memory.max` per enclosing group that has it, swap limits as above, two usage files for all workers and
-  one or two per worker. It writes one combined limit and each changed individual limit. For a worker with
+  one or two per worker. Only if the worker groups show more files than `isotape-workers` does it read
+  `memory.current` for all once more. It writes one combined limit and each changed individual limit. For a worker with
   at most 8 MiB whose limit changes it checks whether the group is empty. It also copies the outer
   `memory.max` and `memory.high` into `isotape-service` when they change, for programs that look only there.
   These files stay open. Only when choosing a worker in `common` over budget does the starter also
