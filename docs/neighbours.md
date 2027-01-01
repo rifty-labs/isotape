@@ -662,9 +662,8 @@ Your service keeps the source texts of programs in one room for all processes, a
 for them: [how large they are](memory.md#how-much-room-is-there-for-source-texts). A tenant with ever new texts takes at
 most an eighth of a room from the others, and then pushes out its own.
 
-⚠️ In the room of your service that holds today only while nobody else has more than an eighth. Else a tenant with ever
-new texts takes up to half of the room from the others. Texts leave whole, so in both cases it can take up to one text
-more: [what happens](memory.md#how-much-room-is-there-for-source-texts) and
+⚠️ In the room of your service an eighth is not the most that it can take today: it can be half of the room, and more.
+[What happens](memory.md#how-much-room-is-there-for-source-texts), and why it is so:
 [#538](https://github.com/rifty-labs/isotape/issues/538).
 
 **One customer with many tenant names** can push out more than an eighth, since isotape does not know that they belong

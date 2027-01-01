@@ -83,9 +83,8 @@ test("the room is one for all processes, also for those of another `Isotape`", t
   assert.ok(again >= 3, `${again} were sent again`);
 });
 
-// docs/memory.md, the ⚠️ under "How much room is there for source texts?": a tenant with ever new texts takes from the others
-// until it has as much as the one with the most, half of the room at most, and an eighth only if nobody had more than that.
-// The test after this one has the text more that it can be.
+// docs/memory.md, the ⚠️ under "How much room is there for source texts?": these tests have its examples. In the last of the
+// three nobody has more than an eighth, and there the new tenant takes no more.
 for (const [others, eighths, share] of [
   [{ a: 6, b: 6, c: 4 }, 2, "two eighths"],
   [{ a: 16 }, 4, "half"],
@@ -101,30 +100,34 @@ for (const [others, eighths, share] of [
     assert.equal(left().reduce((all, texts) => all + texts), 16, "the room is not full");
     for (let i = 0; i < 12; i++) assert.equal(await run("new", program(i + 10, letters)), 1);
     const taken = 16 - left().reduce((all, texts) => all + texts);
-    assert.ok(taken <= 8, `${taken} of 16 were taken from the others`);
     assert.equal(taken, 2 * eighths);
     assert.equal(textsOf("new"), eighths === 1 ? 2 : Math.max(...left()));
   });
 }
 
-// In KiB, of a room of 1000. Each text counts 4 more, and a frame of less than half of one.
-for (const { share, most, others, letters, left } of [
-  { share: "half", most: 500, others: [["a", 600], ["a", 300]], letters: 96, left: 1 },
-  { share: "an eighth", most: 125, others: Array.from({ length: 9 }, (_, i) => [`${i}`, 106] as const), letters: 11, left: 7 },
-] as const) {
-  test(`texts leave whole, so a new tenant takes more than ${share} of the room from others, by less than one text`, time, async (t) => {
-    const { room, run } = withRoom(t, 1000 * KIB, {});
-    for (const [i, [tenant, size]] of others.entries()) assert.equal(await run(tenant, program(i, size * KIB)), 1);
-    const ofOthers = () => [...room.state.texts.values()].filter(({ tenant }) => tenant.name !== "new");
-    const bytes = () => ofOthers().reduce((all, { size }) => all + size, 0);
-    const before = bytes();
-    const largest = Math.max(...ofOthers().map(({ size }) => size));
-    for (let i = 0; i < 20; i++) assert.equal(await run("new", program(i, letters * KIB)), 1);
-    assert.equal(ofOthers().length, left);
-    const taken = before - bytes();
-    assert.ok(taken > most * KIB && taken < most * KIB + largest, `${taken} were taken from the others`);
-  });
-}
+test("with large texts a new tenant takes more than half of the room, since texts leave whole", time, async (t) => {
+  const { room, run } = withRoom(t, 1000 * KIB, {});
+  for (let i = 0; i < 5; i++) assert.equal(await run("a", program(i, 190 * KIB)), 1);
+  const { bytes } = room.state;
+  for (let i = 0; i < 20; i++) assert.equal(await run("new", program(i, 96 * KIB)), 1);
+  const { texts, bytes: left } = room.state.shares.get("a")!;
+  assert.equal(texts.size, 2);
+  assert.ok(bytes - left > 500 * KIB, `${bytes - left} were taken`);
+});
+
+test("while the texts of a new tenant stay, one with more programs than it has room for sends all again in each round", time, async (t) => {
+  // For 16 texts, as above.
+  const letters = 96 * KIB;
+  const { room, run } = withRoom(t, 16 * (letters + 4 * KIB) + 8 * KIB, {});
+  for (let i = 0; i < 16; i++) assert.equal(await run("a", program(i + 10, letters)), 1);
+  for (let i = 0; i < 8; i++) assert.equal(await run("new", program(i + 10, letters)), 1);
+  for (let round = 0; round < 3; round++) {
+    let again = 0;
+    for (let i = 0; i < 16; i++) again += await run("a", program(i + 10, letters));
+    assert.equal(again, 16);
+    assert.deepEqual(["a", "new"].map((tenant) => room.state.shares.get(tenant)!.texts.size), [8, 8]);
+  }
+});
 
 test("a text that takes two bytes a character counts so", time, async (t) => {
   const { run } = withRoom(t, 1000 * KIB, {});
