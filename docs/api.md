@@ -1708,10 +1708,8 @@ points an honest one can cause the same without meaning to.
 - [slow others down](neighbours.md#can-a-tenant-slow-others-down):
   - their programs are compiled anew;
   - their runs wait for memory, mostly some milliseconds, but up to half a second each time for [machine
-    code](memory.md#who-gets-the-room-for-machine-code), also if there is enough, all within that half second: as long
-    as another run has its turn to take room, and then, while programs of others are about to leave it, up to 50
-    milliseconds from the first time that a run has both its own turn and enough room, which can begin anew when V8
-    tries again;
+    code](memory.md#who-gets-the-room-for-machine-code), also if there is enough: while another run has its turn to take
+    room, and while programs of others are about to leave it;
   - runs with more than their part of the heaps [wait for each
     other](neighbours.md#by-large-strings-and-arrays-in-shared-process) for as long as their own limits allow, and those
     that have come to their `heapMiB` for up to 3 seconds;
