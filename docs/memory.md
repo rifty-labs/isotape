@@ -828,16 +828,17 @@ can need more than 80 MiB in one piece, and V8 does not hear while it compiles o
 **How long a program waits for room.** Each time that a program finds no room, now and then also for something else on
 its heap, it waits up to half a second for those that were told to stop or have just ended, or for one that takes its
 room first, also for another tenant's. As soon as more than half of the room is taken it also waits if there is enough
-in all. First, as long as another program has its turn to take room, within the same half second. Then, while somebody
-has just ended or was told to stop for this room: what is free can be in pieces too small, and this may be its last
-try. It does that for 50 milliseconds from the first time that it had its turn and there was enough, however often other
-tenants' programs end or fill the room again; the time it waited for the turn of another before that does not count.
-Then it takes the next room there is, unless another program has its turn to take some: it waits for that one too,
-within the same half second. V8 can try a few times for one piece. If the program has lost its turn between two of these
-tries, mostly because the room was filled again, the 50 milliseconds begin anew within that half second. The room that
-it lets pass can be the last: if others fill all of it right after that and do not stop when told, the program can end
-as under "The gaps", though it had found room. Without this wait that would happen more often: a program would go on
-with a piece too small, a moment before a large one is free.
+in all. First it waits as long as another program has its turn to take room, within the same half second. Then it waits
+while somebody has just ended or was told to stop for this room: what is free can be in pieces too small, and this may
+be its last try. It does that for 50 milliseconds from the first time that it had its turn and there was enough, however
+often other tenants' programs end or fill the room again. What it waited for the turn of another before that counts
+toward the half second, but not toward the 50 milliseconds. Then it takes the next room there is, unless another program
+has its turn to take some: it waits for that one too, within the same half second. V8 can try a few times for one piece.
+If the program has lost its turn between two of these tries, mostly because the room was filled again, the 50
+milliseconds begin anew within that half second. The room that it lets pass can be the last: if others fill all of it
+right after that and do not stop when told, the program can end as under "The gaps", though it had found room. Without
+this wait that would happen more often: a program would go on with a piece too small, a moment before a large one is
+free.
 
 Once it is told to stop, it gets no new half second for the next piece, only what it has not yet waited. That counts for
 its own `wallMs`. One that has compiled a WebAssembly module, or only checked one, can also wait so for faster code of
