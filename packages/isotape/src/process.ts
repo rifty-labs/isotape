@@ -179,6 +179,9 @@ export interface Owner extends HeldOwner {
   gone(process: WorkerProcess): void;
 }
 
+/** How many there were, in all pools. */
+let made = 0;
+
 /** One worker process: hands it runs, calls host functions for it, and ends it when it breaks a rule. */
 export class WorkerProcess implements ChildOwner, Holder, Place {
   /** For its owner: whom it runs programs for. */
@@ -202,6 +205,7 @@ export class WorkerProcess implements ChildOwner, Holder, Place {
   /** If it is worn out: the tenant whose programs have left the most in V8, or have most of what is open for functions of WebAssembly, as `numberOf` has it. Not set if the process names nobody. */
   wornBy: number | undefined;
   readonly isForOne: boolean;
+  readonly number = ++made;
 
   readonly #owner: Owner;
   readonly #child: Child;
@@ -795,7 +799,7 @@ export class WorkerProcess implements ChildOwner, Holder, Place {
     if (hadNoRoom && this.#lastBeside < run.nth) throw new ProtocolError("out-of-order");
     if (hadNoRoom) {
       run.foundNoRoom = true;
-      run.noRoomIn = this;
+      run.noRoomIn = this.number;
     }
     if (run.cancelled) run.endUnstarted();
     this.#free(run, hadNoRoom);
