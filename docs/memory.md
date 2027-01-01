@@ -479,6 +479,16 @@ the others, and then pushes out its own. If nobody has more than an eighth, the 
 leave, whoever they belong to. No run is lost by it: a text that has left is sent and compiled again. Texts of runs on
 their way to a process come on top here too.
 
+⚠️ Today an eighth is not the most that a tenant can take from the others in this room: it only decides who gives way
+first. With texts of one size a new tenant can take two eighths from tenants with 6, 6 and 4 of 16 parts, and half of
+the room from one that had all of it. With large texts it can be more than half, since texts leave whole. What has left
+is sent and compiled again when it is needed, and compiling counts in `cpuMs` and `wallMs`; no run is lost. That goes on
+while the texts of the new tenant stay in the room, also if it sends no more: the tenant that had all of it has room for
+8 of its 16 programs now, and if it runs them in turn, it sends and compiles all 16 again in each round. Holding the
+eighth in the code was tried. Beside a large tenant that rests, an honest one that needs more than an eighth then sent
+and compiled all of its texts again in each round, so it is not done yet:
+[#538](https://github.com/rifty-labs/isotape/issues/538).
+
 **In a process.** All tenants of a process together have room for 64 MiB of texts, eight times the part of one. When it
 is full, those not used for the longest time leave, whoever they belong to, and a run whose text has left sends it
 again. A tenant with ever new texts takes at most 8 MiB of that room from the others, and then pushes out its own. Texts

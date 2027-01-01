@@ -87,8 +87,9 @@ export class TextRoom {
   }
 
   /**
-   * A tenant with ever new texts takes no more than its part from the others, and then pushes out its own. If nobody has more,
-   * the text unused for longest leaves: else one customer could fill the room once, under many names with little each, and an
+   * The part only decides who gives way first: of those with more, the one with the most. So a tenant with ever new texts can
+   * take more than its part from the others, though docs/memory.md promises that it does not: #538. If nobody has more, the
+   * text unused for longest leaves: else one customer could fill the room once, under many names with little each, and an
    * active neighbour with more than those would lose its text after every run.
    */
   makeRoom(): void {
