@@ -34,10 +34,14 @@ interface Run extends Work {
   handed: number;
   neverUp: number;
   foundNoRoom: boolean;
+  noRoomIn?: number;
 }
 
 /** How often somebody asked for the heap that is taken in a process. */
 let heapLooks = 0;
+
+/** How many there were. */
+let processes = 0;
 
 class Process implements Place {
   readonly domain: string;
@@ -58,6 +62,7 @@ class Process implements Place {
   readonly had = new Set<string>();
   /** Whether it was started for one run alone. */
   readonly isForOne: boolean;
+  readonly number = ++processes;
   goneAt = Infinity;
   /** Whether it was the spare one and never was up. */
   isBeside = false;
@@ -241,7 +246,7 @@ class Round {
     const { kept } = this.turns;
     return this.processes.find((one) => {
       const isKept = kept?.process === one && kept.tenant.name !== run.request.tenant;
-      return !one.isLeaving && one.isFull === isFull && !isKept && one.heapMiB + shareOf(run) <= HEAP;
+      return !one.isLeaving && (one.isFull || one.number === run.noRoomIn) === isFull && !isKept && one.heapMiB + shareOf(run) <= HEAP;
     });
   }
 
@@ -713,12 +718,14 @@ class Round {
   /** The programs of all but some of its runs have what these need. */
   sendAway(process: Process, runs: Run[]): void {
     for (const run of runs) {
-      if (process.runs.length === 1 || run.stoppedAt < Infinity || process.isForOne) continue;
+      // Those that were beside it may have ended since.
+      if (process.taken === 1 || run.stoppedAt < Infinity || process.isForOne) continue;
       assert.ok(run.handed <= HANDED_BACK, "a run is handed back again and again");
       this.handedBack[run.handed]!++;
       this.leavePlace(run, process, undefined, true);
       run.endsAt = Infinity;
       run.foundNoRoom = true;
+      run.noRoomIn = process.number;
       this.queue(run);
     }
   }
@@ -1179,6 +1186,21 @@ test("a run that found no room is not sent back there, whichever of them came fi
   assert.notEqual(comes("d", 128), full);
 });
 
+test("a run that found no room waits for nobody if the only other idle process is kept for another tenant", () => {
+  const rules = { maxRuns: 3, maxRunsPerTenant: 1, maxProcesses: 2, shared: true };
+  const { round, all } = scene(rules, [{ runs: ["a"] }, { runs: ["b"] }, ...["x", "y"].map((tenant) => ({ runs: [tenant], is: "for one" as const }))]);
+  const [had, kept] = all as [Process, Process];
+  const [run] = had.runs as [Run];
+  for (const process of [had, kept]) round.leavePlace(process.runs[0]!, process);
+  // As many as there may be, and those for one run alone have theirs.
+  round.queue({ ...run, handed: 1, foundNoRoom: true, noRoomIn: had.number });
+  round.queue({ ...run, order: round.came++, request: { ...run.request, tenant: "large" } });
+  round.turns.kept = { tenant: round.turns.tenants.get("large")!, process: kept };
+  const step = nextStep(round.rules, round.turns, new Set(round.processes));
+  assert.ok(step !== undefined && "tenant" in step);
+  assert.deepEqual([step.tenant.name, step.isAlone, step.instead?.idle], ["a", true, true]);
+});
+
 test("while a tenant has more than counts, no run of others waits for its programs", () => {
   const { round, comes, ends, settle } = ofAll({ maxProcesses: 1 });
   const full = comes("wastes", 900)!;
@@ -1539,6 +1561,54 @@ function looks(rules: Rules, tenants: number, runsEach: number, prepare: (turns:
 }
 
 type Make = (tenant: string, heapMiB?: number) => Run;
+
+/**
+ * The rounds above come to few of the states there can be: some take a dozen ends and answers in one order. So here is any
+ * state that keeps the bounds, whether a round comes to it or not, and the same checks of each step from there.
+ */
+test("whatever state the processes of all are in, no run waits that could start", () => {
+  const { ISOTAPE_SEED } = process.env;
+  const { count } = cases(20_000);
+  const first = Number(ISOTAPE_SEED ?? 1);
+  let sentAway = 0;
+  let atBound = 0;
+  for (let seed = first; seed < first + count; seed++) {
+    const random = new Random(seed);
+    const rules = { maxRuns: 1 + random.below(5), maxRunsPerTenant: 1 + random.below(3), maxProcesses: 1 + random.below(4), shared: true };
+    const most = Math.max(rules.maxProcesses, rules.maxRuns + 1);
+    const processes: { runs: string[]; is?: "worn out" | "for one" }[] = [];
+    // Each of these has a tenant that has nothing else. One that takes no more runs has one, or it would be ended.
+    let atWork = 0;
+    const open = 1 + random.below(rules.maxProcesses);
+    for (let i = 0; i < open; i++) processes.push({ runs: random.below(2) === 0 && atWork < rules.maxRuns ? [`w${atWork++}`] : [] });
+    while (processes.length < most && atWork < rules.maxRuns && random.below(6) > 0) processes.push({ runs: [`w${atWork++}`], is: random.pick(["worn out", "for one"]) });
+    const { round, all, settle } = scene(rules, processes);
+    const takes = all.slice(0, open);
+    // Those at work in them leave room, or none.
+    for (const { runs } of takes) for (const run of runs) (run.request.limits as { heapMiB: number }).heapMiB = random.pick([300, HEAP - 48]);
+    for (let i = 1 + random.below(4); i > 0; i--) {
+      const isSentAway = random.below(2) === 0;
+      const request = { tenant: `t${random.below(3)}`, limits: { heapMiB: random.pick([300, 2000, HEAP - 48]), wallMs: LONGEST } };
+      const noRoomIn = isSentAway ? random.pick(takes).number : undefined;
+      round.queue({ order: round.came++, request, startedAt: 0, stoppedAt: Infinity, endsAt: Infinity, handed: Number(isSentAway), neverUp: 0, foundNoRoom: isSentAway, ...(noRoomIn !== undefined && { noRoomIn }) });
+    }
+    const waits = [...round.turns.line];
+    const tenant = random.pick(waits);
+    if (random.below(2) === 0 && !tenant.next!.foundNoRoom) {
+      round.turns.kept = { tenant, process: random.pick(takes) };
+      round.turnOf = tenant.name;
+    }
+    sentAway += Number(waits.some(({ next }) => next!.foundNoRoom));
+    atBound += Number(all.length === most && atWork < rules.maxRuns);
+    try {
+      settle();
+    } catch (error) {
+      throw new Error(`To see it again: ISOTAPE_SEED=${seed}. ${JSON.stringify(rules)}`, { cause: error });
+    }
+  }
+  assert.ok(sentAway > count / 4, `a run was sent away in only ${sentAway} of them`);
+  assert.ok(atBound > count / 20, `only ${atBound} had as many processes as there may be, and a place for a run`);
+});
 
 test("idle processes go by the last turn, then the longest idle, then the first in the pool", () => {
   const rules = { maxRuns: 3, maxRunsPerTenant: 2, maxProcesses: 3, shared: false };
