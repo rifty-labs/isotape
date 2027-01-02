@@ -253,11 +253,11 @@ impl WorkerGroups {
     /// Only the workers' own usage affects the limits of individual workers. An error for one leaves the others running.
     pub fn bound(&mut self) -> io::Result<()> {
         self.is_too_much = false;
-        let Now { have, limits } = self.layout.read()?;
-        self.is_too_much = limits.is_too_much;
+        let (Now { have, limits }, is_too_much, asked) = self.layout.read_taking_back()?;
+        self.is_too_much = is_too_much;
         self.at_floor = limits.at_floor;
         self.most = limits.most;
-        let mut done = Ok(());
+        let mut done = asked;
         // What those have that have little, with files, as long as much is left. That is one call for each and not two, and there may be
         // hundreds. What of it is files shows in the sum, and they have no more of them than there is room for.
         let is_room = limits.is_room(have.bytes);
@@ -364,7 +364,8 @@ impl WorkerGroups {
     }
 
     pub fn is_still_too_much(&mut self) -> io::Result<bool> {
-        Ok(self.layout.read()?.limits.is_too_much)
+        let (_, is_too_much, asked) = self.layout.read_taking_back()?;
+        asked.map(|()| is_too_much)
     }
 
     /// Also by memory that no number of a process shows.
@@ -717,6 +718,31 @@ impl Layout {
         self.unlimited = !eligible;
         let limits = Limits::new(size, eligible.then_some(self.reserve_mib), have.bytes);
         Ok(Now { have, limits })
+    }
+
+    /// What all workers have, and whether that is more than is theirs. Files that the kernel can take back are not theirs, but
+    /// `memory.stat` of all may say so late, in either direction (#530, #551). So where the workers have more than their limit,
+    /// the kernel is asked to take back what is beyond it, and then `memory.current` says it. Without `memory.reclaim`, and after
+    /// an error of it for this look, `memory.stat` says it.
+    fn read_taking_back(&mut self) -> io::Result<(Now, bool, io::Result<()>)> {
+        let now = self.read()?;
+        if self.reclaim.is_none() || now.have.used <= now.limits.for_all {
+            let is_too_much = self.reclaim.is_none() && now.limits.is_too_much;
+            return Ok((now, is_too_much, Ok(())));
+        }
+        let asked = (self.take_back)(self, now.have.used - now.limits.for_all);
+        let now = self.read()?;
+        Ok(match asked {
+            Err(error) if error.raw_os_error() != Some(libc::EAGAIN) => {
+                let is_too_much = now.limits.is_too_much;
+                (now, is_too_much, Err(error))
+            }
+            // What it could not take back counts, also where it took back less than was asked.
+            _ => {
+                let is_too_much = now.limits.for_all < now.have.used;
+                (now, is_too_much, Ok(()))
+            }
+        })
     }
 
     fn repeat_limits(&mut self) -> io::Result<()> {

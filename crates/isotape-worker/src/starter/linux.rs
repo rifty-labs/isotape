@@ -416,6 +416,8 @@ struct Kept {
     names: u64,
     /// What it has of files.
     files: u64,
+    /// `memory.current`, files too.
+    used: u64,
 }
 
 impl Kept {
@@ -437,6 +439,7 @@ fn kept_by(used: &str, kinds: &str) -> io::Result<Kept> {
         bytes: used.saturating_sub(left),
         files: left,
         names: says("slab_reclaimable"),
+        used,
     })
 }
 

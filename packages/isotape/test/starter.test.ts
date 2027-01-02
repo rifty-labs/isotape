@@ -560,6 +560,22 @@ test("a service hears that its memory groups have no limit any more, with all of
   assert.match(warnings[1]!.message, /[^a]a{290,300}[^a]/);
 });
 
+test("a service hears once that Linux cannot give back the files of its worker processes, and they run", time, async (t) => {
+  const warnings: (Error & { code?: string })[] = [];
+  const note = (warning: Error) => void warnings.push(warning);
+  process.on("warning", note);
+  t.after(() => process.off("warning", note));
+  const why = "this Linux has no memory.reclaim for groups, which came with Linux 5.19";
+  const binary = script("says-reclaim", `echo '{"gap":"reclaim","why":"${why}"}' >&3; exec '${workerBinary()}' "$1" "$2" "$3"`);
+  for (let i = 0; i < 2; i++) {
+    const pool = new Pool(readPoolOptions({}), new Starter(binary, workerBinary()));
+    assert.equal((await pool.run(readRunOptions({ tenant: "a", code: "export default 1" }))).status, "ok");
+    await pool.close(true);
+  }
+  assert.deepEqual(warnings.map(({ code }) => code), ["ISOTAPE_NO_MEMORY_GROUPS"]);
+  assert.match(warnings[0]!.message, /^isotape cannot ask Linux to give back the cached files .* Linux 5\.19 and later can\. Why: this Linux has no memory\.reclaim .* What to change: docs\/memory\.md, /);
+});
+
 test("a service hears once that its programs have the same turn as itself, with what to do, and they run", time, async (t) => {
   const warnings: (Error & { code?: string })[] = [];
   const note = (warning: Error) => void warnings.push(warning);

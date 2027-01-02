@@ -432,7 +432,9 @@ says nothing of this. A program that has taken over the worker can end that one 
 same of the second. `"service"`: the kernel may end the service before a worker. `"limit"`: the starter cannot see the limit of its
 group, or it is one of cgroups v1, and goes by the machine. `"groups"`: it can make no groups, and `"group"`: a worker got none of its own, and `"unlimited"`: the groups are there and no limit counts for them any more, all three only with `--groups`.
 Two more gaps with that option report the reserve. `"reserve"` gives the requested and active amounts if they differ.
-`"floor"` means that the reserve leaves less than 8 MiB for all workers. On macOS `"groups"` always comes then.
+`"floor"` means that the reserve leaves less than 8 MiB for all workers. `"reclaim"`: Linux has no `memory.reclaim` for the
+workers' group (it came with 5.19), so after the outer limit falls the starter counts their cached files by `memory.stat`, which Linux
+may bring up to date late, and can end a worker although all would fit (*Worker usage*, below). On macOS `"groups"` always comes then.
 `"priority"`: the system lets no thread change its nice value, so the programs of all workers have [the same turn on a
 processor](api.md#who-has-the-processor-first) as the service, see [Which threads give way](#which-threads-give-way).
 `"gvisor"`: the name of the system says that it is gVisor, which accepts some of what isotape asks and does not do it. It comes before the first worker. [What is
@@ -557,6 +559,11 @@ the group of the service, such as a systemd unit or a container
   combined limit, one thirty-second of the outer size clamped to 16 through 256 MiB. If the gap would leave
   less than half the remaining room for this worker, allow half instead. Always allow what it already has.
   A small worker (no larger than the gap) gets its limit rounded down in steps of a sixteenth of the gap.
+- *Whether all fit.* By `memory.current` of the workers' group, files too. Where that is above their combined budget, the
+  starter writes the difference to `memory.reclaim` of that group and reads `memory.current` again: only what the kernel could not
+  take back counts, also if it answers `EAGAIN` for taking back less. The kernel takes files of all workers, those of other
+  starters and in `common` too, and their own memory stays, because there is no swap beside groups. Another error of the write is
+  reported as `look`, and that look goes by `memory.stat` of the group, as it does without `memory.reclaim` (Linux before 5.19, `reclaim`).
 - *Worker usage.* Subtract reclaimable cached files from `memory.current` using `memory.stat`. Shared memory,
   file names and memory given back with `MADV_FREE` then written again count as taken. When more than twice
   the gap remains, a small worker needs only one read. Any part of that reading that might be files counts
@@ -576,8 +583,8 @@ the group of the service, such as a systemd unit or a container
   A process waiting to be reaped can count long after it gave back its memory, so there is no
   further extension. Slow or overlapping exits can still cost another worker its run.
   The starter waits for memory to return before lowering the combined limit, so
-  Linux need not end another worker for that same excess. Each starter acts only on its own workers, checks
-  the excess again before ending one, and limits new workers while waiting. A sudden reduction can fill the
+  Linux need not end another worker for that same excess. Each starter acts only on its own workers, asks the kernel again for files and
+  checks the excess again before ending one, and limits new workers while waiting. A sudden reduction can fill the
   outer group before the next look. Before Linux 6.16 the kernel can reclaim memory during the write itself.
 - *The other limits.* `pids.max` is 16 more than the starter allows. `memory.oom.group` stays 0,
   and that of the container does not count for a limit further in.
@@ -588,7 +595,10 @@ the group of the service, such as a systemd unit or a container
   one or two per worker. It writes one combined limit and each changed individual limit. For a worker with
   at most 8 MiB whose limit changes it checks whether the group is empty. It also copies the outer
   `memory.max` and `memory.high` into `isotape-service` when they change, for programs that look only there.
-  These files stay open. Only when choosing a worker in `common` over budget does the starter also
+  These files stay open. Only where all workers have more than their budget does a look also write `memory.reclaim` once
+  and read the two usage files for all again, as does the check before an end. The write returns when the kernel has taken back
+  that much or found too little: it takes some milliseconds for hundreds of MiB of files that nobody writes to, and the
+  starter does nothing else meanwhile. Only when choosing a worker in `common` over budget does the starter also
   read `pids.current` once. It already reads each process's thread count from `/proc/<pid>/status`.
   While waiting it looks up one saved worker number in its table and checks for that process
   as it compares the workers. It makes no extra pass and sets no separate timer.

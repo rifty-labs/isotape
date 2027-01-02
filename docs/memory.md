@@ -1423,7 +1423,9 @@ it, or other programs fill the machine, Linux chooses which process to end as it
   until the next check. A large step can still end it ([#445](https://github.com/rifty-labs/isotape/issues/445)).
   Earlier peaks in open files, the service's allocator and the machine's file cache no longer affect the combined limit.
 - **When one worker takes nearly everything.** Its [own limit](#how-much-may-a-worker-process-have) can end it first.
-- **When the outer limit falls.** isotape may end the largest worker to fit the new budget. ⚠️ Not always the
+- **When the outer limit falls.** isotape may end the largest worker to fit the new budget. Files that workers have read
+  do not count: isotape first asks Linux to give back what it can of them. Linux before 5.19 cannot be asked, and there
+  isotape warns once and may end a worker although all would fit. ⚠️ Not always the
   largest, and sometimes more than needed, if some workers share the group `common`: see
   [Allow time for a resize](#what-else-is-there-to-know) ([#540](https://github.com/rifty-labs/isotape/issues/540)).
   Before Linux 6.16, lowering a limit while a process reads files can also end it while Linux waits for the files to arrive

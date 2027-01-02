@@ -69,7 +69,7 @@ type Message =
   | { readonly refused: number; readonly error: number }
   | { readonly killed: number }
   | { readonly total: number }
-  | { readonly gap: "service" | "end-first" | "look" | "limit" | "groups" | "group" | "unlimited" | "reserve" | "floor" | "priority" | "gvisor"; readonly why: string }
+  | { readonly gap: "service" | "end-first" | "look" | "limit" | "groups" | "group" | "unlimited" | "reserve" | "floor" | "reclaim" | "priority" | "gvisor"; readonly why: string }
   | { readonly ended: number; readonly code: number | null; readonly signal: number | null; readonly memory?: number; readonly threads?: number; readonly headless?: number; readonly unasked?: true; readonly filled?: number }
   | { readonly unavailable: string };
 
@@ -396,6 +396,9 @@ const noGroups = {
     "and not only the process that took too much",
   group:
     "isotape could not make a memory group for a worker process, so that one shares a group with others: if memory runs out, Linux may end any of them",
+  reclaim:
+    "isotape cannot ask Linux to give back the cached files of its worker processes here, so when the outer memory limit falls it may end a worker process although all would fit. " +
+    "Linux 5.19 and later can",
 };
 const noPriority =
   "The programs of isotape have the same right to the processor as your service here, so while they compute your service may have to wait longer for its turn, about three times as long with many of them. " +

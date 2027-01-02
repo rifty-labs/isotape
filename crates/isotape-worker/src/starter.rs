@@ -426,6 +426,9 @@ impl Starter {
                 if let Some(why) = groups.different_reserve() {
                     self.tell_gap("reserve", &io::Error::other(why))?;
                 }
+                if let Some(why) = groups.cannot_take_back() {
+                    self.tell_gap("reclaim", &io::Error::other(why))?;
+                }
                 self.groups = Some(groups);
                 self.tell_of_limits()?;
             }
