@@ -310,6 +310,8 @@ These are summaries, written by hand, and without those two files:
   Not valid in the same sense.
 - [Long bytes on macOS](results/2026-12-29-macos-long-bytes.md): #516, with two sizes of the pipes' room. Not valid in
   the same sense.
+- [Host calls one after another](results/2026-12-30-host-calls-in-a-row.md): #525, before and after, on GitHub's runners.
+  Not valid in the same sense.
 
 Up to #102 a debug build of the harness started the engines; now it is a release build. Its own work counts in one
 place: in `first-run`, on every line but `isotape from Node`, the clock starts just before the harness starts the

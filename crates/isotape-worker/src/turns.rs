@@ -7,7 +7,9 @@
 use std::fs::File;
 use std::io::{self, PipeReader, PipeWriter, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use isotape_core::BytesFile;
@@ -17,6 +19,15 @@ use crate::serve::Reading;
 /// How long the program may compute between two waits before the other thread reads again. A message of the service lies there
 /// unread for twice as long at most: the thread begins anew if the program has waited meanwhile.
 const REST: Duration = Duration::from_micros(250);
+
+/// So long the program looks again and again whether its answer is there, before it sleeps. A function of the service that has its
+/// result at once answers within that, and to wake a thread that sleeps takes a good part of the call. Only on Linux: on GitHub's
+/// Macs calls were slower for it.
+const LOOKS_FOR: Option<Duration> = if cfg!(target_os = "linux") {
+    Some(Duration::from_micros(50))
+} else {
+    None
+};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Holder {
@@ -51,6 +62,8 @@ pub struct Turns {
     /// Of the pipe that `reading` reads.
     pipe: RawFd,
     bell: Bell,
+    /// Only who has the turn uses it.
+    looks: Looks,
 }
 
 impl Turns {
@@ -68,6 +81,7 @@ impl Turns {
             pipe: input.as_raw_fd(),
             reading: Mutex::new(Reading::new(input, file)),
             bell,
+            looks: Looks::default(),
         }
     }
 
@@ -197,19 +211,94 @@ impl Turns {
             revents: 0,
         };
         let mut both = [entry(self.pipe), entry(self.bell.hears.as_raw_fd())];
-        poll(
-            &mut both,
-            until.map(|until| until.saturating_duration_since(Instant::now())),
-        );
+        if !self.looks(&mut both, until) {
+            poll(
+                &mut both,
+                until.map(|until| until.saturating_duration_since(Instant::now())),
+            );
+        }
         if both[1].revents != 0 {
             self.bell.is_heard();
         }
         both[0].revents != 0
     }
 
+    /// Looks for [`LOOKS_FOR`]. False if the program is to sleep now: nothing has come, or to look is not worth it.
+    fn looks(&self, both: &mut [libc::pollfd; 2], until: Option<Instant>) -> bool {
+        let Some(looks_for) = LOOKS_FOR else {
+            return false;
+        };
+        let end = Instant::now() + looks_for;
+        // A timer that is due sooner says nothing about the answers.
+        if until.is_some_and(|until| until < end) || !self.looks.is_next() {
+            return false;
+        }
+        loop {
+            poll(both, Some(Duration::ZERO));
+            let [is_there, has_rung] = both.each_ref().map(|entry| entry.revents != 0);
+            if has_rung && !is_there {
+                // That says nothing about the answers either.
+                return true;
+            }
+            // Asked after the look: this thread may have lost the processor before it.
+            let is_late = Instant::now() >= end;
+            if is_there || is_late {
+                self.looks.ended(is_there, is_late);
+                return is_there;
+            }
+            // No test holds this, only the figures for few processors: others that need this one may go first. It can be the service, with the answer.
+            thread::yield_now();
+        }
+    }
+
     /// Wakes the program in [`Self::wait_for_news`], now or when it comes there next.
     pub fn ring(&self) {
         self.bell.ring();
+    }
+}
+
+/// Whether the program looks before it sleeps. After it has done so in vain it sleeps at once for some waits, and for twice as many
+/// each time that it was in vain again: the next answers may take long too. Then to look is processor time for nothing, its own
+/// and, if there are few processors, that of the service and of other programs.
+struct Looks {
+    /// So many waits begin with sleep.
+    sleeps: AtomicU32,
+    /// So many will, when it next looks in vain.
+    after: AtomicU32,
+}
+
+impl Looks {
+    const LEAST: u32 = 16;
+    const MOST: u32 = 1024;
+
+    /// The program begins to wait.
+    fn is_next(&self) -> bool {
+        let sleeps = self.sleeps.load(Relaxed);
+        self.sleeps.store(sleeps.saturating_sub(1), Relaxed);
+        sleeps == 0
+    }
+
+    /// It has looked. If something is there, but late, that was in vain too: others had the processor meanwhile, so there are too
+    /// few to look.
+    fn ended(&self, is_there: bool, is_late: bool) {
+        let after = self.after.load(Relaxed);
+        let (sleeps, after) = if is_there && !is_late {
+            (0, after / 2)
+        } else {
+            (after, after * 2)
+        };
+        self.sleeps.store(sleeps, Relaxed);
+        self.after
+            .store(after.clamp(Self::LEAST, Self::MOST), Relaxed);
+    }
+}
+
+impl Default for Looks {
+    fn default() -> Self {
+        Self {
+            sleeps: AtomicU32::new(0),
+            after: AtomicU32::new(Self::LEAST),
+        }
     }
 }
 
@@ -272,7 +361,6 @@ impl Bell {
 mod tests {
     use std::fs::File;
     use std::os::fd::OwnedFd;
-    use std::thread;
 
     use super::*;
 
@@ -407,6 +495,82 @@ mod tests {
         assert!(turns.wait_for_news(Some(Instant::now())));
         drop(writer);
         assert!(turns.wait_for_news(None), "the end is news too");
+    }
+
+    #[test]
+    fn a_program_that_looks_in_vain_sleeps_at_once_for_longer_each_time() {
+        let looks = Looks::default();
+        let sleeps = || (0..).take_while(|_| !looks.is_next()).count();
+        assert_eq!(sleeps(), 0, "the first time it looks");
+        for (at, expected) in [16, 32, 64, 128, 256, 512, 1024, 1024]
+            .into_iter()
+            .enumerate()
+        {
+            // Whether it came late or not at all.
+            looks.ended(at % 2 == 1, true);
+            assert_eq!(sleeps(), expected);
+        }
+        // One that comes in time is not enough to take the next ones for as quick.
+        looks.ended(true, false);
+        assert_eq!(sleeps(), 0);
+        looks.ended(false, true);
+        assert_eq!(sleeps(), 512);
+        for _ in 0..10 {
+            looks.ended(true, false);
+            assert_eq!(sleeps(), 0, "it goes on looking while they come");
+        }
+        looks.ended(false, true);
+        assert_eq!(sleeps(), 16);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_program_that_has_looked_in_vain_sleeps_and_still_wakes_for_all_news() {
+        let (turns, mut writer) = turns();
+        let sleeps = || turns.looks.sleeps.load(Relaxed);
+        for (round, is_pipe) in [false, true].into_iter().enumerate() {
+            thread::scope(|scope| {
+                let waits = scope.spawn(|| turns.wait_for_news(None));
+                // Nothing comes before it has given up.
+                while sleeps() == 0 {
+                    thread::yield_now();
+                }
+                assert_eq!(sleeps(), 16 << round);
+                if is_pipe {
+                    writer.write_all(b"x").unwrap();
+                } else {
+                    turns.ring();
+                }
+                assert_eq!(waits.join().unwrap(), is_pipe);
+            });
+            turns.looks.sleeps.store(0, Relaxed);
+            if !is_pipe {
+                // While it looks, the bell alone counts for nothing.
+                turns.ring();
+                assert!(!turns.wait_for_news(None));
+                assert_eq!((sleeps(), turns.looks.after.load(Relaxed)), (0, 32));
+            }
+        }
+        // Both are there before it looks.
+        turns.ring();
+        assert!(turns.wait_for_news(None));
+        assert!(
+            (&turns.bell.hears).read(&mut [0]).is_err(),
+            "it has heard the bell too"
+        );
+    }
+
+    /// Else one that is always due would keep a program from looking for its answers, or have it look too soon.
+    #[test]
+    fn a_timer_that_is_due_soon_is_no_look_in_vain() {
+        let (turns, _writer) = turns();
+        for sleeps in [0, 16] {
+            turns.looks.sleeps.store(sleeps, Relaxed);
+            for _ in 0..100 {
+                assert!(!turns.wait_for_news(Some(Instant::now())));
+            }
+            assert_eq!(turns.looks.sleeps.load(Relaxed), sleeps);
+        }
     }
 
     /// `poll` cannot wait for a part of a millisecond there.

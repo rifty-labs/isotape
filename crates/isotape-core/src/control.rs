@@ -105,7 +105,7 @@ pub(crate) struct Control {
     state: Mutex<State>,
     /// An answer came, or the order to stop.
     news: Condvar,
-    /// The thread sleeps in [`wait`](Self::wait). Only that thread writes it, and nobody waits for it to change.
+    /// The thread sleeps in [`wait`](Self::wait), or looks for a moment before it does. Only that thread writes it, and nobody waits for it to change.
     is_waiting: AtomicBool,
     /// The program has to stop: `state` says so too, or an exception has left a job. For loops that ask
     /// often.
@@ -733,7 +733,7 @@ impl Control {
         }
     }
 
-    /// Whether the program waits for an answer or a timer, and needs no processor.
+    /// Whether the program waits for an answer or a timer, and needs no processor, but for a moment at first.
     pub(crate) fn is_waiting(&self) -> bool {
         self.is_waiting.load(Ordering::Relaxed)
     }
