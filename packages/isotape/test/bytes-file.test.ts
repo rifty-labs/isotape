@@ -355,19 +355,18 @@ test("one tenant may take all the room until its process ends, and the others ge
 });
 
 test("a program that goes on costs the others of a shared process the way by the file, and nothing else", { ...time, ...needsFile }, async (t) => {
-  // So there are 50 MiB for all files.
-  system(t, 100 * MIB);
+  // So small that nobody takes long over it. 10 of these are still long enough for the file: that is for 64 KiB or more.
+  const PART = 20 * 1024;
+  // So there are 50 parts for all files.
+  system(t, 100 * PART);
   const seen = watchSteps(t);
   const { run } = open(t, { placement: "shared-process" });
   await run("a");
   const runs: Run[] = [];
-  // Where each was started. A run forgets that when it leaves its place.
-  const startedIn: WorkerProcess[] = [];
   const { start } = WorkerProcess.prototype;
   t.mock.method(WorkerProcess.prototype, "start", function (this: WorkerProcess, run: Run) {
     start.call(this, run);
     runs.push(run);
-    startedIn.push(this);
   });
   const [began, answer] = [Promise.withResolvers<void>(), Promise.withResolvers<Uint8Array>()];
   const limits = { cpuMs: 30_000, wallMs: 30_000 };
@@ -376,17 +375,16 @@ test("a program that goes on costs the others of a shared process the way by the
   const beside = run("b", { code: `export default async (_, host) => (${isIt})(await host.get())`, host: { get }, limits });
   await began.promise;
   // In the loop it ignores its stop, so its thread goes on until the process ends. Its limit is processor time: by the other
-  // one it could be stopped before it gets there. Before the loop it takes in the 45 MiB, and that has cost it more than a
-  // second of its processor time, so it has 4.
+  // one it could be stopped before it gets there. What it takes in before the loop costs processor time too, so that is small.
   let isInLoop = false;
   const code = "export default async (_, host) => { await host.get(); host.loops(); [].indexOf.call({ length: 2 ** 53 - 1 }, 1); }";
-  const large = { get: () => new Uint8Array(45 * MIB), loops: () => void (isInLoop = true) };
-  assert.equal((await run("a", { code, host: large, limits: { cpuMs: 4000, wallMs: 30_000 } })).status, "limit");
-  assert.ok(isInLoop, "The program was stopped by its cpuMs before it came to the loop, so it did not go on: it needs more time");
-  // Its process gives up the thread, and says so before or after the end of the run.
-  const old = startedIn[1]!;
-  await until(() => old.isLeaving);
-  const bytes = new Uint8Array(10 * MIB).fill(7);
+  const large = { get: () => new Uint8Array(45 * PART), loops: () => void (isInLoop = true) };
+  assert.equal((await run("a", { code, host: large, limits: { cpuMs: 1000, wallMs: 30_000 } })).status, "limit");
+  assert.ok(isInLoop, "The program was stopped before it came to the loop, so it did not go on");
+  // The end of that run says that its thread goes on. From then on the process takes no more runs, also if it has not said yet
+  // that it is leaving.
+  assert.ok(runs[0]!.process!.isLeaving, "The program stopped when told, or its process still takes runs");
+  const bytes = new Uint8Array(10 * PART).fill(7);
   const next = () => run("c", { code: `export default ${isIt}`, input: bytes, limits });
   // In the next process, while the old one is still there. That one has 10 seconds left, so nothing is waited for before
   // its last run has what it needs.
@@ -400,13 +398,13 @@ test("a program that goes on costs the others of a shared process the way by the
     inFile = given[0].places.length;
   });
   answer.resolve(bytes);
-  assert.deepEqual(valueOf(await beside), [10 * MIB, true]);
+  assert.deepEqual(valueOf(await beside), [10 * PART, true]);
   assert.equal(inFile, 0, "the answer has the place that the thread may still read");
-  assert.deepEqual(valueOf(await inNext), [10 * MIB, true]);
+  assert.deepEqual(valueOf(await inNext), [10 * PART, true]);
   // With its last run the old process ends, and the room is free.
-  await until(() => bytesTaken() < 45 * MIB);
+  await until(() => bytesTaken() < 45 * PART);
   const places = watchPlaces(t);
-  assert.deepEqual(valueOf(await next()), [10 * MIB, true]);
+  assert.deepEqual(valueOf(await next()), [10 * PART, true]);
   assert.deepEqual(places, [1]);
   assert.deepEqual(seen.wrong, []);
 });
