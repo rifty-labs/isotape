@@ -24,7 +24,7 @@ import { Spare } from "../src/spare.ts";
 import { Starter } from "../src/starter.ts";
 import { watchSteps } from "./holds.ts";
 import { isKnown, starters, until, workers } from "./processes.ts";
-import { living, watchStarts } from "./starts.ts";
+import { living, type Start, watchStarts } from "./starts.ts";
 
 const time = { timeout: 30_000 };
 const folder = mkdtempSync(join(tmpdir(), "isotape-"));
@@ -1188,15 +1188,21 @@ function loads(t: TestContext) {
   return told;
 }
 
-/** The next spare process that is told what to load, as soon as it is. The pipe has been given no more than the beginning of that. */
-function nextSpare(t: TestContext): Promise<Spare["state"]> {
-  const { promise, resolve } = Promise.withResolvers<Spare["state"]>();
+/**
+ * The next spare process that is told what to load, as soon as it is. It gets the beginning of that, and the rest when `goOn` is
+ * called: else a process that reads fast could have all of it before the test looks. `started` are the processes of its pool.
+ */
+function nextSpare(t: TestContext, started: readonly Start[]): Promise<Spare["state"] & { goOn: () => void }> {
+  const { promise, resolve } = Promise.withResolvers<Spare["state"] & { goOn: () => void }>();
   const { ready } = Spare.prototype;
   const mocked = t.mock.method(Spare.prototype, "ready", function (this: Spare) {
     ready.call(this);
     if (this.state.has === undefined) return;
     mocked.mock.restore();
-    resolve(this.state);
+    const pipe = started.at(-1)!.stdin!;
+    // The first write is asked for already, so this comes right behind it, and before the next one.
+    process.nextTick(() => pipe.cork());
+    resolve({ ...this.state, goOn: () => pipe.uncork() });
   });
   return promise;
 }
@@ -1438,16 +1444,17 @@ test("two tenants who take turns with their environments cause one load for each
 });
 
 test("a tenant that comes while its environment is on its way to the spare process waits for the rest of that, and nothing is loaded ahead", time, async (t) => {
-  const { pool, run } = open(t);
+  const { pool, run, started } = open(t);
   // Larger than what a pipe takes at once.
   const { environment, from } = await prepared(pool, "globalThis.y = new Uint8Array(24 << 20).fill(7); globalThis.x = 24");
-  const next = nextSpare(t);
+  const next = nextSpare(t, started);
   await run("a", from);
-  const { child, has } = await next;
+  const { child, has, goOn } = await next;
   assert.ok(!has!.brings.sent && !has!.loads.sent, "all of it was sent already");
   const spare = pool.state.spare!;
   const result = run("b", from);
   assert.ok(hasTenant(pool, spare));
+  goOn();
   const ended = await result;
   assert.ok(ended.status === "ok" && ended.value === 24);
   assert.ok(has!.brings.sent && !has!.loads.sent);
@@ -1457,12 +1464,15 @@ test("a tenant that comes while its environment is on its way to the spare proce
 
 test("the spare process ends when the environment is released that is loaded there or on its way", time, async (t) => {
   for (const isThere of [false, true]) {
-    const { pool, run } = open(t);
-    const next = nextSpare(t);
+    const { pool, run, started } = open(t);
+    const next = nextSpare(t, started);
     const { environment, from } = await prepared(pool, "globalThis.y = new Uint8Array(24 << 20).fill(7); globalThis.x = 1");
     await run("a", from);
-    const { has } = await next;
-    if (isThere) await until(() => has!.loads.sent);
+    const { has, goOn } = await next;
+    if (isThere) {
+      goOn();
+      await until(() => has!.loads.sent);
+    }
     assert.equal(has!.loads.sent, isThere);
     const spare = pool.state.spare!;
     environment.release();
