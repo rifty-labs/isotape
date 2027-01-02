@@ -118,6 +118,10 @@ struct Had {
     is_with_files: bool,
 }
 
+/// For people, where Linux cannot be asked to take back files.
+const NO_RECLAIM: &str = "this Linux has no memory.reclaim for groups, which came with Linux 5.19. So after the outer limit falls, isotape counts \
+    the cached files of workers by memory.stat, which Linux may bring up to date late, and it can end a worker process although all would fit";
+
 /// Groups can be made there, and take a limit. But they do not hold to it, and nothing says so.
 const IN_GVISOR: &str = "this container runs in gVisor, which does not hold groups to their limit: for groups run it without gVisor";
 
@@ -341,6 +345,11 @@ impl WorkerGroups {
         self.at_floor
     }
 
+    /// Why files that the kernel can take back may count as memory of the workers.
+    pub fn cannot_take_back(&self) -> Option<&'static str> {
+        self.layout.reclaim.is_none().then_some(NO_RECLAIM)
+    }
+
     pub fn different_reserve(&self) -> Option<String> {
         let requested = self.requested_mib;
         let active = self.layout.reserve_mib;
@@ -463,6 +472,10 @@ struct Layout {
     above: Vec<Above>,
     /// The limits of `root`, for the group of the service.
     repeated: Vec<Repeated>,
+    /// `memory.reclaim` of all workers, where Linux has it: from 5.19 on.
+    reclaim: Option<File>,
+    /// What writes there. In tests what plays the kernel.
+    take_back: fn(&Layout, u64) -> io::Result<()>,
 }
 
 /// A group around the workers and the service.
@@ -665,9 +678,25 @@ impl Layout {
             machine: Again::open(Path::new("/proc/meminfo"))?,
             had_swap: swap_of_machine() != Some(0),
             unlimited: false,
+            reclaim: match File::options()
+                .write(true)
+                .open(workers.join("memory.reclaim"))
+            {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                file => Some(file?),
+            },
+            take_back: Self::take_back,
             have,
             workers,
         })
+    }
+
+    /// Asks the kernel to take back so many bytes of what it can, files. It returns when it has, or has found too little: then
+    /// `EAGAIN`. Groups are made only where the workers cannot use swap, so their own memory stays.
+    fn take_back(&self, bytes: u64) -> io::Result<()> {
+        self.reclaim
+            .as_ref()
+            .map_or(Ok(()), |file| put(file, bytes))
     }
 
     fn read(&mut self) -> io::Result<Now> {
@@ -1546,5 +1575,334 @@ mod tests {
         let site = Site::find(&system).unwrap();
         assert_eq!(site.missing_limits(Some(8)), [NO_LIMIT]);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    const FILE: u64 = 16 << 20;
+    /// What all workers had in a red round of #530 on Linux 7.0, the file of the third with it.
+    const ALL: u64 = 518_504_448;
+
+    /// Three workers in a folder laid out like the groups, the third with 16 MiB of a file, as in #530. The files of the kernel are
+    /// plain files here, and what the kernel does when the starter writes to `memory.reclaim` is played by [`kernel`]: that
+    /// replaces the kernel, not anything of isotape. What a real kernel does is in `tests/starter/groups.rs`.
+    struct Look {
+        name: &'static str,
+        /// `memory.current` of all workers, files too.
+        all: u64,
+        /// What `memory.stat` of all shows of files. Linux may bring it up to date late, in either direction.
+        files: u64,
+        /// What the kernel can take back.
+        can_take_back: u64,
+        budget: u64,
+        /// Whether this Linux has `memory.reclaim`.
+        reclaim: bool,
+    }
+
+    /// What [`Look::take`] saw.
+    struct Taken {
+        is_too_much: bool,
+        /// The limit written for all, and that for the third.
+        written: [String; 2],
+        /// What the starter asked the kernel to take back, one after the other.
+        asked: Vec<u64>,
+        /// What the starter had to say about it.
+        cannot_take_back: Option<&'static str>,
+    }
+
+    /// What the kernel does: it takes back files up to what is asked, as far as there are any, and says `EAGAIN` if that is
+    /// less. What is asked is written, one number to a line, for the test to see.
+    fn kernel(layout: &Layout, bytes: u64) -> io::Result<()> {
+        let number = |file: &str| {
+            fs::read_to_string(layout.workers.join(file))
+                .unwrap()
+                .trim()
+                .parse::<u64>()
+                .unwrap()
+        };
+        let taken = bytes.min(number("can-take-back"));
+        fs::write(
+            layout.workers.join("can-take-back"),
+            (number("can-take-back") - taken).to_string(),
+        )
+        .unwrap();
+        fs::write(
+            layout.workers.join("memory.current"),
+            (number("memory.current") - taken).to_string(),
+        )
+        .unwrap();
+        let asked = fs::read_to_string(layout.workers.join("asked")).unwrap_or_default();
+        fs::write(layout.workers.join("asked"), format!("{asked}{bytes}\n")).unwrap();
+        match taken < bytes {
+            true => Err(io::Error::from_raw_os_error(libc::EAGAIN)),
+            false => Ok(()),
+        }
+    }
+
+    impl Look {
+        fn groups(&self) -> (PathBuf, WorkerGroups) {
+            let name = format!("isotape-look-{}-{}", self.name, std::process::id());
+            let root = std::env::temp_dir().join(name);
+            // What a failed round has left.
+            let _ = fs::remove_dir_all(&root);
+            let workers = root.join(WORKERS);
+            fs::create_dir_all(workers.join(COMMON)).unwrap();
+            fs::create_dir_all(root.join(SERVICE)).unwrap();
+            let stat = |anon: u64, files: u64| {
+                format!(
+                    "anon {anon}\nfile {files}\nshmem 0\nactive_file 0\ninactive_file {files}\n"
+                )
+            };
+            let mut files = vec![
+                ("memory.max", (self.budget + (256 << 20)).to_string()),
+                ("memory.swap.max", "0".into()),
+                ("isotape-service/memory.max", String::new()),
+                ("isotape-workers/memory.max", String::new()),
+                ("isotape-workers/common/cgroup.procs", String::new()),
+                ("isotape-workers/memory.current", self.all.to_string()),
+                (
+                    "isotape-workers/memory.stat",
+                    stat(self.all.saturating_sub(self.files), self.files),
+                ),
+                (
+                    "isotape-workers/can-take-back",
+                    self.can_take_back.to_string(),
+                ),
+            ];
+            if self.reclaim {
+                files.push(("isotape-workers/memory.reclaim", String::new()));
+            }
+            for (file, text) in files {
+                fs::write(root.join(file), text).unwrap();
+            }
+            let site = Site {
+                root: root.clone(),
+                above: vec![root.clone()],
+                leaf: None,
+                not_ours: None,
+            };
+            let mut layout = Layout::open(&site, 256).unwrap();
+            layout.take_back = kernel;
+            let of = [
+                (1, 247_320_576, 246_439_936, 0),
+                (2, 247_615_488, 246_439_936, 0),
+                (3, 22_671_360, 5_361_664, FILE),
+            ]
+            .map(|(number, has, anon, files)| {
+                let folder = workers.join(format!("worker-{number}"));
+                fs::create_dir(&folder).unwrap();
+                fs::write(folder.join("memory.current"), has.to_string()).unwrap();
+                fs::write(folder.join("memory.stat"), stat(anon, files)).unwrap();
+                fs::write(folder.join("memory.max"), "").unwrap();
+                let group = Group {
+                    number,
+                    has: Has::open(&folder).unwrap(),
+                    limit: to_write(&folder.join("memory.max")).unwrap(),
+                    folder,
+                    set: None,
+                    had: None,
+                };
+                (number, Box::new(group))
+            });
+            let groups = WorkerGroups {
+                layout,
+                keeper: None,
+                of: of.into(),
+                requested_mib: 256,
+                at_floor: false,
+                most: 0,
+                is_too_much: false,
+                for_all: None,
+            };
+            (root, groups)
+        }
+
+        /// One look of the starter.
+        fn take(self) -> Taken {
+            let (root, mut groups) = self.groups();
+            groups.bound().unwrap();
+            Self::seen(root, &groups)
+        }
+
+        fn seen(root: PathBuf, groups: &WorkerGroups) -> Taken {
+            let workers = root.join(WORKERS);
+            let written = ["memory.max", "worker-3/memory.max"]
+                .map(|file| fs::read_to_string(workers.join(file)).unwrap());
+            let asked = fs::read_to_string(workers.join("asked")).unwrap_or_default();
+            let asked = asked.lines().map(|line| line.parse().unwrap()).collect();
+            fs::remove_dir_all(root).unwrap();
+            Taken {
+                is_too_much: groups.is_too_much(),
+                written,
+                asked,
+                cannot_take_back: groups.cannot_take_back(),
+            }
+        }
+    }
+
+    /// The sum shows nothing yet of the file that the third has just read, or half (#530). The kernel takes back what is
+    /// beyond the budget, and no worker has to end.
+    #[test]
+    fn files_that_the_sum_does_not_show_yet_end_no_worker() {
+        let budget = ALL - FILE + (12 << 20);
+        for (name, files) in [("late", 0), ("half-late", FILE / 2)] {
+            let taken = Look {
+                name,
+                all: ALL,
+                files,
+                can_take_back: FILE,
+                budget,
+                reclaim: true,
+            }
+            .take();
+            assert!(!taken.is_too_much, "{name}: no worker has to end");
+            assert_eq!(taken.asked, [4 << 20], "{name}: what is beyond the budget");
+            assert_eq!(taken.written[0], budget.to_string(), "{name}");
+            assert_eq!(taken.cannot_take_back, None);
+        }
+    }
+
+    /// The sum still shows a file that is gone, or the groups do (#536, seed 161 of #551): that memory is the workers' own, and
+    /// the limit of all has to wait until one has ended.
+    #[test]
+    fn a_file_that_is_gone_hides_no_memory_that_is_too_much() {
+        let budget = ALL - (4 << 20);
+        for (name, files, can_take_back) in [("gone", FILE, 0), ("in-part", FILE, 2 << 20)] {
+            let taken = Look {
+                name,
+                all: ALL,
+                files,
+                can_take_back,
+                budget,
+                reclaim: true,
+            }
+            .take();
+            assert!(taken.is_too_much, "{name}");
+            assert_eq!(taken.asked, [4 << 20], "{name}");
+            assert_eq!(taken.written[0], "", "{name}: the limit of all waits");
+        }
+    }
+
+    /// Nothing is asked where all fit already.
+    #[test]
+    fn where_all_fit_nothing_is_taken_back() {
+        let taken = Look {
+            name: "fit",
+            all: ALL,
+            files: 0,
+            can_take_back: FILE,
+            budget: ALL,
+            reclaim: true,
+        }
+        .take();
+        assert!(!taken.is_too_much);
+        assert!(taken.asked.is_empty());
+        assert_eq!(taken.written[0], ALL.to_string());
+    }
+
+    /// Before Linux 5.19 `memory.stat` counts as it did, and the starter can say why that may cost a worker.
+    #[test]
+    fn without_memory_reclaim_memory_stat_counts() {
+        let budget = ALL - FILE + (12 << 20);
+        let taken = Look {
+            name: "no-reclaim",
+            all: ALL,
+            files: 0,
+            can_take_back: FILE,
+            budget,
+            reclaim: false,
+        }
+        .take();
+        assert!(
+            taken.is_too_much,
+            "the sum is late, and nothing else says so"
+        );
+        assert!(taken.asked.is_empty());
+        assert_eq!(taken.cannot_take_back, Some(NO_RECLAIM));
+    }
+
+    /// The second check before an end asks the kernel again, and goes by what is left.
+    #[test]
+    fn the_check_before_an_end_asks_the_kernel_too() {
+        let look = Look {
+            name: "still",
+            all: ALL,
+            files: FILE,
+            can_take_back: 0,
+            budget: ALL - (4 << 20),
+            reclaim: true,
+        };
+        let (root, mut groups) = look.groups();
+        groups.bound().unwrap();
+        assert!(groups.is_too_much());
+        // Meanwhile the third has read another 6 MiB of a file, which the kernel can take back.
+        let workers = root.join(WORKERS);
+        fs::write(
+            workers.join("memory.current"),
+            (ALL + (6 << 20)).to_string(),
+        )
+        .unwrap();
+        fs::write(workers.join("can-take-back"), (6 << 20).to_string()).unwrap();
+        assert!(groups.is_still_too_much().unwrap());
+        // It has given back all that was too much.
+        fs::write(
+            workers.join("memory.current"),
+            (ALL - (4 << 20) + (3 << 20)).to_string(),
+        )
+        .unwrap();
+        fs::write(workers.join("can-take-back"), (3 << 20).to_string()).unwrap();
+        assert!(!groups.is_still_too_much().unwrap());
+        let taken = Look::seen(root, &groups);
+        assert_eq!(taken.asked, [4 << 20, 10 << 20, 3 << 20]);
+    }
+
+    /// What goes to the kernel is a number of bytes, which `memory.reclaim` takes.
+    #[test]
+    fn the_starter_writes_to_memory_reclaim_what_is_too_much() {
+        let look = Look {
+            name: "written",
+            all: ALL,
+            files: 0,
+            can_take_back: FILE,
+            budget: ALL - (4 << 20),
+            reclaim: true,
+        };
+        let (root, mut groups) = look.groups();
+        groups.layout.take_back = Layout::take_back;
+        groups.bound().unwrap();
+        // A plain file takes nothing back.
+        assert!(groups.is_too_much());
+        let asked = fs::read_to_string(root.join(WORKERS).join("memory.reclaim")).unwrap();
+        fs::remove_dir_all(root).unwrap();
+        assert_eq!(asked, (4 << 20).to_string());
+    }
+
+    /// Whatever the sum shows of files, in either direction: too much is only what the kernel cannot take back.
+    #[test]
+    fn too_much_is_what_the_kernel_cannot_take_back() {
+        let sizes = [0, 4, 16, 240, 500, 528].map(|mib: u64| mib << 20);
+        let mut by_sum_alone = 0;
+        for all in sizes {
+            for files in sizes.into_iter().filter(|files| *files <= all) {
+                for can_take_back in sizes.into_iter().filter(|can| *can <= all) {
+                    for budget in sizes.into_iter().filter(|budget| *budget >= 8 << 20) {
+                        let taken = Look {
+                            name: "grid",
+                            all,
+                            files,
+                            can_take_back,
+                            budget,
+                            reclaim: true,
+                        }
+                        .take();
+                        let of = [all, files, can_take_back, budget];
+                        assert_eq!(taken.is_too_much, all - can_take_back > budget, "{of:?}");
+                        let asked: &[u64] = if all > budget { &[all - budget] } else { &[] };
+                        assert_eq!(taken.asked, asked, "{of:?}");
+                        by_sum_alone += u32::from((all - files > budget) != taken.is_too_much);
+                    }
+                }
+            }
+        }
+        // Else the rounds above would show nothing that the sum alone gets wrong.
+        assert!(by_sum_alone > 50, "{by_sum_alone}");
     }
 }

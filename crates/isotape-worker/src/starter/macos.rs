@@ -69,6 +69,10 @@ impl WorkerGroups {
         match *self {}
     }
 
+    pub fn cannot_take_back(&self) -> Option<&'static str> {
+        match *self {}
+    }
+
     pub fn at_floor(&self) -> bool {
         match *self {}
     }
