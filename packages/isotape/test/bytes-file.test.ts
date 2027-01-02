@@ -372,11 +372,18 @@ test("a program that goes on costs the others of a shared process the way by the
   const get = () => (began.resolve(), answer.promise);
   const beside = run("b", { code: `export default async (_, host) => (${isIt})(await host.get())`, host: { get }, limits });
   await began.promise;
-  // It ignores its stop, so its thread goes on until the process ends. Its limit is processor time: by the other one it could
-  // be stopped before it gets there.
-  const code = "export default async (_, host) => { await host.get(); [].indexOf.call({ length: 2 ** 53 - 1 }, 1); }";
-  const large = { get: () => new Uint8Array(45 * MIB) };
-  assert.equal((await run("a", { code, host: large, limits: { cpuMs: 1000, wallMs: 30_000 } })).status, "limit");
+  // In the loop it ignores its stop, so its thread goes on until the process ends. Its limit is processor time: by the other
+  // one it could be stopped before it gets there. Before the loop it takes in the 45 MiB, and that can cost it more than a
+  // second of its processor time, so it has 4.
+  let isInLoop = false;
+  const code = "export default async (_, host) => { await host.get(); host.loops(); [].indexOf.call({ length: 2 ** 53 - 1 }, 1); }";
+  const large = { get: () => new Uint8Array(45 * MIB), loops: () => void (isInLoop = true) };
+  assert.equal((await run("a", { code, host: large, limits: { cpuMs: 4000, wallMs: 30_000 } })).status, "limit");
+  assert.ok(isInLoop, "The program was stopped before it came to the loop, so it did not go on: it may need more time");
+  // The end of that run says that its thread goes on. From then on the process takes no more runs, also if it has not said yet
+  // that it is leaving.
+  const why = "The program stopped when told, or its process still takes runs, or the run beside it is over already";
+  assert.ok(runs[0]!.process?.isLeaving, why);
   const bytes = new Uint8Array(10 * MIB).fill(7);
   const next = () => run("c", { code: `export default ${isIt}`, input: bytes, limits });
   // In the next process, while the old one is still there. That one has 10 seconds left, so nothing is waited for before
