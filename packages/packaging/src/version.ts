@@ -13,6 +13,11 @@ export function releaseVersion(cargo = readFileSync(join(REPOSITORY, "Cargo.toml
   return version;
 }
 
+/** The commit that the packages are made from. npm's proof of where a package comes from names the same one. */
+export function releaseCommit(): string {
+  return execFileSync("git", ["rev-parse", "HEAD"], { cwd: REPOSITORY, encoding: "utf8" }).trim();
+}
+
 /** What a worker says of itself, such as `isotape-worker 1.2.3 (V8 15.8.62.113-rusty)`. Only on its own system. */
 export function askWorker(file: string): string {
   return execFileSync(file, ["--version"], { encoding: "utf8" }).trim();
